@@ -83,7 +83,8 @@ Before device onboarding, real-device deploy/smoke, fleet coverage or buy advice
 ## Background processes and waiting
 
 - Never write `sleep N && <check>` — the harness blocks long leading sleeps, and the pattern can't react to early completion. If you catch yourself writing `sleep`, pick the right primitive below.
-- Check on a long command later → Bash `run_in_background: true`; you're notified on exit. It dies with the session, so a build, test suite or device run that must survive a restart goes through `pueue` instead (see "Long-running jobs" in `AGENTS.md`), and `pueue wait <id>` in a background Bash call gives the notification.
+- Next step depends on a long command (gate before push, build before deploy) → the whole workflow is one cvfile target, started and waited for in the foreground, in this turn (see "Long-running jobs" in `AGENTS.md`). Run `id=$(timeout 590 cv -d -wait -label <name> <target>)` as a foreground Bash call with `timeout: 600000`; while it exits 124, run `timeout 590 cv -wait "$id"` the same way, and take the last exit status as the job's. Never end the turn while such a job runs: nothing wakes a finished turn. A chain of `cv -d -- <command>` jobs is not a workflow.
+- Genuinely other work to do meanwhile → Bash `run_in_background: true`; you're notified on exit only while the session is still in a turn. It dies with the session. Collect the result before finishing.
 - Wait on a condition (log line, port open, file exists) → `Monitor` with an `until <check>; do sleep 2; done` loop.
 - Come back after a real wait (minutes+) → `ScheduleWakeup`.
 

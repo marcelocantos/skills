@@ -621,11 +621,25 @@ Push (or merge), tag, and create the GitHub release. Run unattended unless somet
    - **gated-push:** Ensure HEAD is the default branch with release-prep commits. `git push origin <default>` (hooks must run — never `--no-verify`). If push is refused by the hook, fix and retry; do not bypass. This push is a Ship-plane action: the owner's `/release` invocation is its authorisation (see "Push ≠ tag"), and Phase B's local gate must have been green. If the run was interrupted, amended, or resumed from a held state, re-confirm with the owner before pushing — `~/.claude/gates.md`.
    - **pr-fallback only:** Squash-merge via `~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>`. Bypassed-check / post-merge CI reporting from the old PR flow applies only here — and only as post-hoc signal, not as the owner gate.
 
-   In the held-release case, stop after this step and report plainly; pick up at step 5 when authorisation arrives.
+   In the held-release case, stop after this step and report plainly; pick up at step 3a where the repo has one, otherwise step 5, when authorisation arrives.
 
 2. **Validate version strings**: Before tagging, verify that any in-source version strings match the release version. For C/C++ projects with version macros, check that the `#define` values match the tag (strip leading `v`). Fail early if they don't — the version commit from B.4 should have already handled this, but double-check.
 
 3. **Push check**: Ensure all commits (version bump, etc.) are on `origin/<default>` before tagging. After step 1, local default should already match origin; double-check with `git status -sb`.
+
+3a. **npm preflight (only when the Makefile has a `publish-npm-preflight:` target).** Run it before anything is tagged. When resuming a held release, run it again before step 5: the default branch may have moved while the release was held.
+   ```bash
+   log=$(mktemp -t npm-preflight.XXXXXX)
+   if ! make publish-npm-preflight VERSION=<ver-without-v> >"$log" 2>&1; then
+     echo "npm preflight FAILED — do not create the release:" >&2
+     tail -20 "$log" >&2
+     echo "full log: $log" >&2
+     exit 1
+   fi
+   tail -3 "$log"
+   rm -f "$log"
+   ```
+   It reads the tip of origin's default branch, not the working tree. A failure stops the release before step 5.
 
 4. **Regenerate distribution files / local package**: If `# artifact_builder` is `local`, build the tarballs **now**, before tagging:
    - `VERSION=<ver-without-v> make release-dist` if that target exists,
@@ -669,6 +683,20 @@ Push (or merge), tag, and create the GitHub release. Run unattended unless somet
    Step 0.5 "unreleased fixes" check) rely on that invariant holding
    and explicitly do **not** call `gh` for latency reasons, so it must
    be the release skill that keeps local state in sync.
+
+6a. **npm publish (only when the Makefile has a `publish-npm:` target).** Run it on its own, not in parallel with steps 7 and 8, and branch on its exit status, never through a pipe.
+   ```bash
+   log=$(mktemp -t npm-publish.XXXXXX)
+   if ! make publish-npm VERSION=<ver-without-v> >"$log" 2>&1; then
+     echo "npm publish FAILED — the GitHub release exists but the npm package does not:" >&2
+     tail -30 "$log" >&2
+     echo "full log: $log" >&2
+     exit 1
+   fi
+   tail -3 "$log"
+   rm -f "$log"
+   ```
+   The target builds from origin's tag in a fresh checkout with a scrubbed environment and exits 0 only when the registry lists the version, so it is safe to re-run. Do not wire in a publisher that reads the working tree. On failure, do not delete the release or the tag; fix the cause and run the step again. Name the npm version in the step 10 report.
 
 7. **Go module tags**: If the project contains Go modules in subdirectories
    (e.g., `go/sqlpipe/go.mod`), create subdirectory-prefixed tags for each
