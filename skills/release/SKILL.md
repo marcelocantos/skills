@@ -41,7 +41,17 @@ Collect B.7's background result before committing the version bump and pushing �
 
 ## Invocation
 
-The user runs `/release`. No arguments needed — the skill discovers everything from the repo.
+The user runs `/release`, or an Overseer brief names a repo in the
+notify set defined in shared AGENTS.md and identifies the commit whose
+project gate and cross-provider review have passed. The brief authorises
+the next minor release and its required pushes. Hard rule #7 still
+applies. If the repo requires a release PR, obtain explicit permission
+before creating or pushing to it.
+
+Halt a notify-set run for a release freeze, a store version in flight,
+a post-1.0 breaking change, a 1.0 cut, a new public package name or any
+version other than the next minor. Apply the owner reservations in
+AGENTS.md and all project gates.
 
 ## Workflow
 
@@ -55,7 +65,13 @@ The user runs `/release`. No arguments needed — the skill discovers everything
 
 The detailed substeps below are sequenced under these three phases. Where the previous workflow asked *"Proceed to Phase N+1?"* between substeps, that question is gone — substeps run back-to-back unless something in Phase B's concerns list fires.
 
-**Push ≠ tag.** Landing release-prep on the default branch and `gh release create <tag>` are two separate steps, decoupled in time. In a straight-through `/release` run with no user interruption, the original invocation authorises the entire pipeline — push *and* tag *and* brew install — and the agent should not stop and ask between them. Re-authorisation is only required when the user has interrupted and amended the flow (e.g. "hold the tag, I want to add more tests first"). Master can keep accumulating commits between a prep push and the eventual tag; when the tag is cut, it points at whatever HEAD has at that moment. A held-but-untagged release is a normal long-lived state.
+**Push and tag.** The original invocation authorises the push, tag and
+install in a straight-through run, subject to the repo's gates. If a run
+was interrupted, amended or resumed from a hold, reconfirm with the owner
+before the next push or tag. A notify-set run may resume without
+reconfirmation if the release tree still matches the recorded reviewed
+commit, the gate remains valid and the owner has cleared any explicit
+hold. A held store release always requires reconfirmation.
 
 ### Phase A: Up-front clarification
 
@@ -600,9 +616,11 @@ Then **decide whether to proceed unattended**. Default is **yes — proceed stra
 - A `manual` pre-merge or pre-release gate fired (surface its prompt now).
 - An unresolved **local gate** failure; on pr-fallback, also unresolved PR CI that overlaps release artifacts.
 
-Routine items are **not** serious concerns. Don't ask just to confirm something the user already authorised by running `/release`.
+Use the release authority established at invocation for routine items.
 
-**Defer-the-tag** is routine: if the user wants more work before tagging, on gated-push push prep commits (or leave them local if they asked not to push yet), report held-untagged, and stop; on pr-fallback merge the prep PR then stop. Later authorisation re-enters Phase C at the tag step against current HEAD.
+**Defer the tag.** If the owner requests a hold, follow their instructions
+on whether to land the prep commits and report the release as held.
+Apply the push and tag reconfirmation rules before resuming.
 
 If the report shows no serious concerns: print the report, say *"proceeding to Phase C"*, and continue.
 
@@ -615,10 +633,15 @@ Push (or merge), tag, and create the GitHub release. Run unattended unless somet
 **Re-entrancy and the held-release state.** Phase C is one continuous flow under a normal `/release` invocation — push/merge *and* tag *and* brew install. The split-in-time case only arises when the user interrupted Phase B to defer the tag:
 
 - Land prep on default (gated-push push, or pr-fallback merge) and stop. Master is held-untagged.
-- Further commits can land on master before the tag; when authorised, re-enter at the tag step against current HEAD.
+- Further commits can land on master before the tag. Apply the
+  reconfirmation rules against the release tree before resuming.
+
+For a notify-set release, verify before publishing that the project gate
+and cross-provider approval cover the tree to be shipped, including any
+release-prep changes. Apply this check again before tagging if HEAD changed.
 
 1. **Land on the default branch:**
-   - **gated-push:** Ensure HEAD is the default branch with release-prep commits. `git push origin <default>` (hooks must run — never `--no-verify`). If push is refused by the hook, fix and retry; do not bypass. This push is a Ship-plane action: the owner's `/release` invocation is its authorisation (see "Push ≠ tag"), and Phase B's local gate must have been green. If the run was interrupted, amended, or resumed from a held state, re-confirm with the owner before pushing — `~/.claude/gates.md`.
+   - **gated-push:** Ensure HEAD is the default branch with release-prep commits. Apply the push and tag reconfirmation rules above and check that Phase B's local gate passed. Run `git push origin <default>` with hooks enabled. If a hook refuses the push, fix the issue and recheck the gate before retrying.
    - **pr-fallback only:** Squash-merge via `~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>`. Bypassed-check / post-merge CI reporting from the old PR flow applies only here — and only as post-hoc signal, not as the owner gate.
 
    In the held-release case, stop after this step and report plainly; pick up at step 3a where the repo has one, otherwise step 5, when authorisation arrives.
@@ -806,6 +829,9 @@ Push (or merge), tag, and create the GitHub release. Run unattended unless somet
     - Release URL
     - Homebrew install command (if tap was set up): `brew install <tap-owner>/tap/<project>`
     - Confirmation that the new version is installed locally: **CLI** `--version` output **and**, for MCP servers / supervised daemons, the **listening process** (supervisor status, port, pid, binary path). Do not suggest the owner restart supervisord or `brew services` — you already did that in step 9.
+
+    For a notify-set release, give the owner one line after publication
+    and applicable install verification with the repo, version and rollback.
 
     **Local publish scripts** (e.g. bullseye `scripts/release-publish.sh`) should embed the supervised restart and port/process check so `make release` cannot report success on a stale daemon.
 

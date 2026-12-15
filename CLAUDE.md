@@ -14,7 +14,7 @@ These eight are inviolable. Everything else in this file is strong guidance, not
 3. **Squash-only merges.** Never `git merge`; always squash-merge via PR **when** merging to the default branch through the PR path.
 4. **Never commit secrets** — `.env`, credentials, private keys. (test fixtures with fake creds are fine)
 5. **Read the language file before writing that language** — Python/Go/C++/Rust/TLA+/SQL (see "Languages" in `AGENTS.md`).
-6. **Releases bump MINOR only.** Never choose a MAJOR or PATCH version on your own initiative — under any circumstances, bugfixes and tiny tweaks included. Only the user initiates a major/patch release. Writing a version with PATCH ≠ 0 (or a MAJOR bump) you weren't told to write verbatim is a violation. Releases go through the `/release` skill — never hand-roll a version bump or `gh release create` (detail under "Tools, output & task conventions"). **Store products add a second lock:** while the ledger says the current version is in flight (`make release-inflight` exits 3), there is no bump at all — fixes ship as another build of that version (see "Mobile store releases" in `AGENTS.md`).
+6. **Releases bump MINOR only.** Never choose a MAJOR or PATCH version on your own initiative — under any circumstances, bugfixes and tiny tweaks included. Only the user initiates a major/patch release. Writing a version with PATCH ≠ 0 (or a MAJOR bump) you weren't told to write verbatim is a violation. Releases go through the `/release` skill — never hand-roll a version bump or `gh release create` (detail under "Tools, output & task conventions"). Eligible notify-set minor releases use standing authorisation. **Store products add a second lock:** while the ledger says the current version is in flight (`make release-inflight` exits 3), there is no bump at all — fixes ship as another build of that version (see "Mobile store releases" in `AGENTS.md`).
 7. **No PR / push-for-PR without an explicit user request.** Do not open pull requests, run `/push`, or push a branch in order to create a PR because work “feels done.” Local commits are the default. See "Delivery: local by default" in `AGENTS.md` and "Pull requests" below.
 8. **Do not introduce or recommend TOML** for new config, examples, MCP snippets, or docs. Prefer JSON, YAML, or plain text. Editing or preserving **existing** TOML is fine — do not migrate away unprompted, and do not invent more of it.
 
@@ -24,10 +24,10 @@ Default to acting, not asking — on the **Build plane** (see Delivery in
 `AGENTS.md`). Fix bugs, run tests, choose defaults, commit, integrate
 **locally**, restart services, keep going. Undo on disk is cheap.
 
-**Ship plane is not bias-toward-action.** Push, PR, CI-merge, and
-release are slow human/remote gates. Hard rule #7: stay local until the
-user opens Ship (`/push`, “ship”, “open a PR”, …). Do not “be helpful”
-by shipping because Build work finished.
+**Ship only with authority.** Use the standing notify-set release rule
+in AGENTS.md for eligible minor releases. Otherwise, wait for the user
+to open Ship (`/push`, “ship”, “open a PR”, …). Hard rule #7 applies
+to PRs.
 
 Reserve questions for decisions that are **both ambiguous and hard to
 reverse on a shared remote** — force-push, merge to origin, publish a
@@ -107,14 +107,16 @@ Before device onboarding, real-device deploy/smoke, fleet coverage or buy advice
 
 ## Pull requests (Ship plane)
 
-Shared rail: [Delivery: two planes](AGENTS.md) in `AGENTS.md` + hard rule #7.
+See [Delivery: local work and shipping](AGENTS.md) and hard rule #7.
 
 - **Default: Build only** — commit and integrate locally; no PR theater.
-- **Ship** only when the user opens that plane (`/push`, “open a PR”,
-  “ship it”, “push as you go” for a defined scope). Finishing Build work
-  is not Ship permission.
+- **Ship** when the user opens that plane (`/push`, “open a PR”,
+  “ship it”, “push as you go” for a defined scope) or the notify-set
+  release rule in AGENTS.md applies.
 - **When Ship is open:** `/push` (not ad-hoc `gh`); one PR per objective;
-  CI green before merge; squash-merge and releases need user confirmation.
+  CI green before merge. Squash-merges and releases outside the notify set
+  need user confirmation. The gate and a cross-provider review supply
+  confirmation for the next minor release in the notify set.
 - **Stacked PRs:** if a GitHub stack is already open, merge from the **top** via
   `PUT …/pulls/{n}/merge-async` (squash + `direct_merge`) so downstack PRs land
   together — never the multi-PR dance. Detail in `AGENTS.md` ("Merging stacked
