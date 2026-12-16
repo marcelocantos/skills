@@ -6,7 +6,9 @@ user-invocable: true
 
 # Republish Skills
 
-Syncs the contents of `~/.claude/skills/` to the `marcelocantos/skills` GitHub repo and pushes.
+Syncs the owner's skills from `~/.claude/skills/` to the `marcelocantos/skills` GitHub repo and pushes.
+
+What is published is decided by provenance, not by whatever happens to be in the folder. yadm does not track every owner skill, so the copy rule excludes every directory named `synced` (vendor skills installed beside the owner's). `guard.sh` runs after the copy and before any push. It refuses the publish if a `synced` directory is in the tree, or if a licence file reserves all rights to someone other than the owner. Hidden directories such as `.trash` stay excluded by the existing `.*` rule; the same licence check would refuse them if they were ever copied.
 
 ## Gate check
 
