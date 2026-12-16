@@ -1,9 +1,10 @@
 skills_src = $[shell echo ~/.claude/skills]
 
 !publish:
-    @echo "Syncing skills from $skills_src..."
+    @echo "Syncing owner skills from $skills_src (skipping synced/)..."
     mkdir -p skills
-    rsync -a --exclude='.*' --delete $skills_src/ skills/
+    rsync -a --exclude='.*' --exclude='synced/' --delete $skills_src/ skills/
+    ~/.claude/skills/republish-skills/guard.sh .
     @echo "Copying CLAUDE.md and convergence.md..."
     cp ~/.claude/CLAUDE.md CLAUDE.md
     cp ~/.claude/convergence.md convergence.md
