@@ -835,6 +835,42 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
 
     **Local publish scripts** (e.g. bullseye `scripts/release-publish.sh`) should embed the supervised restart and port/process check so `make release` cannot report success on a stale daemon.
 
+10b. **Notify subscribers.** After the release exists and the step 10
+    report is ready. This never decides whether the release succeeded.
+    One message per subscriber for this tool and version. A second run
+    sends nothing.
+
+    ```bash
+    log=$(mktemp -t release-notify.XXXXXX)
+    ~/.claude/skills/release/notify.py \
+      --tool <project> \
+      --version <version> \
+      --notes-file <notes-file> \
+      --release-url <release-url> \
+      --upgrade '<upgrade-command>' \
+      >"$log" 2>&1 || true
+    cat "$log"
+    rm -f "$log"
+    ```
+
+    `<upgrade-command>` is the one command from step 10:
+    `brew upgrade <tap-owner>/tap/<project>` when a tap exists,
+    otherwise the `go install` or `npm install -g` command for that
+    release. One command, not one per platform.
+
+    If the log contains a block between `===== RELEASE NOTIFY =====`
+    and `===== END RELEASE NOTIFY =====`, paste that block verbatim
+    into the final report. Subscribers have not been told. The Jevons
+    Overseer sends from that block. Do not send it yourself, and do
+    not add addresses to the report.
+
+    If the log says `already-sent: yes`, the notice was already sent.
+    Do not paste a new block and do not ask the Overseer to send again.
+
+    `|| true` is required here and only here: a missing sender, an
+    empty list, or a send failure is news in the report, and must not
+    fail the release. The log is what keeps a miss from being silent.
+
 11. **Clean the tree**: If `bullseye.yaml` is dirty, run
     `~/.claude/skills/release/finalize.sh <version>` to commit it
     locally (no push). Do **not** retire targets here. Achievement
