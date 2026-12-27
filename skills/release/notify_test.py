@@ -187,7 +187,7 @@ class NotifyTest(unittest.TestCase):
         self.assertIn("outcome: opted-out", out)
         code, out = self.run_notify(self.base("--dry-run"))
         self.assertIn("would-send: 0", out)
-        self.assertIn("reason: no recipient for this release", out)
+        self.assertIn("reason: every subscriber has opted out", out)
 
     def test_dry_run_is_address_free_and_writes_nothing(self) -> None:
         write(self.subs, "a@example.com\nb@example.com tools=vellum\nc@example.com tools=cv\nnot-an-email\n", mode=0o644)
@@ -324,22 +324,44 @@ class NotifyTest(unittest.TestCase):
         self.assertIn("outcome: refused", marked)
         self.assertFalse((self.state / "vellum").exists())
 
+    def each_sender(self):
+        for sender in (["--sender", "none"], ["--sender", "command", "--send-cmd", str(self.send_cmd)]):
+            yield self.run_notify(self.base(*sender), {"SPY": str(self.spy)})
+
     def test_nobody_is_a_visible_failure(self) -> None:
         cases = (
-            ("a@example.com tools=cv\n", ""),
-            ("a@example.com\n", "a@example.com vellum\n"),
-            ("not-an-email\n", ""),
+            (None, ""),
+            ("", ""),
             ("# nobody\n", ""),
+            ("not-an-email\n", ""),
+            ("a@example.com\n", "a@example.com vellum\n"),
         )
         for listing, optout in cases:
-            write(self.subs, listing)
+            if listing is None:
+                self.assertFalse(self.subs.exists())
+            else:
+                write(self.subs, listing)
             write(self.root / "optout", optout)
-            for sender in (["--sender", "none"], ["--sender", "command", "--send-cmd", str(self.send_cmd)]):
-                code, out = self.run_notify(self.base(*sender), {"SPY": str(self.spy)})
+            for code, out in self.each_sender():
                 self.assertEqual(code, notify.EXIT_NOBODY, out)
                 self.assertTrue(out.startswith("outcome: nobody\n"), out)
                 self.assertIn("alert: NOTICE NOT SENT", out)
                 self.assert_no_addresses(out, ["a@example.com"])
+        self.assertFalse(self.spy.exists())
+
+    def test_tools_filter_is_intended(self) -> None:
+        cases = (
+            ("a@example.com tools=cv\n", ""),
+            ("a@example.com tools=cv\nb@example.com\n", "b@example.com vellum\n"),
+        )
+        for listing, optout in cases:
+            write(self.subs, listing)
+            write(self.root / "optout", optout)
+            for code, out in self.each_sender():
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith("outcome: filtered (intended)\n"), out)
+                self.assertNotIn("NOTICE NOT SENT", out)
+                self.assert_no_addresses(out, ["a@example.com", "b@example.com"])
         self.assertFalse(self.spy.exists())
 
     def test_reaching_someone_exits_zero(self) -> None:
@@ -359,7 +381,7 @@ class NotifyTest(unittest.TestCase):
         script = "~/.claude/skills/release/notify.py \\\n"
         self.assertEqual(block.count(script), 1)
         write(self.root / "notes", "Ships the fix.\n")
-        write(self.subs, "a@example.com tools=cv\n")
+        write(self.subs, "# nobody\n")
         redirected = (
             f'"{sys_executable()}" "{HERE / "notify.py"}" --subscribers "{self.subs}" '
             f'--state-dir "{self.state}" --repo-check off --sender none \\\n'
@@ -667,7 +689,7 @@ class NotifyTest(unittest.TestCase):
     def test_invalid_encoding_is_one_line(self) -> None:
         self.subs.write_bytes(b"\xff\xfe")
         code, out = self.run_notify(self.base("--sender", "none"))
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, notify.EXIT_NOBODY, out)
         self.assertIn("outcome: failed", out)
         self.assertIn("not valid utf-8", out)
         self.assertNotIn("Traceback", out)

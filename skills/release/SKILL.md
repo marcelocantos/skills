@@ -857,7 +857,7 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
 
 10b. **Notify subscribers.** After the release exists and the step 10
     report is ready. This never decides whether the release succeeded,
-    but a notice that reached nobody must be reported as a failure.
+    but a list that could not reach anyone must be reported as a failure.
     Quote every value you substitute. One notice per recipient for this
     tool and version; a recipient is told only after a sent fact exists.
 
@@ -918,13 +918,16 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
       `failed-lines:` send recorded nothing and is retried by the next
       run. An `unverified-lines:` send may have gone out and is never
       resent (see `outcome: uncertain`).
-    - `outcome: nobody` (exit 3) — the notice reached no one. This is
-      a failed notice, not a quiet success. The final report must carry
-      its own line, `NOTICE NOT SENT: <project> <version>`, with the
-      `reason:`, any `filtered-lines:`, `opted-out-lines:` or
-      `malformed-lines:`. A filter or opt-out may be the owner's
-      choice: never edit the list or the opt-out file to make the
-      notice go out. The release itself still stands.
+    - `outcome: filtered (intended)` (exit 0) — every subscriber's own
+      `tools=` list excludes this tool. That is the intended outcome:
+      paste the line, with no alert. Never edit the list to change it.
+    - `outcome: nobody` (exit 3) — no line could receive notices: the
+      list is missing, unreadable, empty, all malformed or all opted
+      out. This is a failed notice. The final report must carry its own
+      line, `NOTICE NOT SENT: <project> <version>`, with the `reason:`
+      and any `opted-out-lines:` or `malformed-lines:`. Never edit the
+      list or the opt-out file to make the notice go out. The release
+      itself still stands.
     - `outcome: failed` — the notice failed, with a reason that has
       no address.
     - `outcome: in-progress` — another run holds this release.

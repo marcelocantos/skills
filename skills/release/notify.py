@@ -34,8 +34,10 @@ Guards about correctness, not approval: the notice and its links may
 name only public repositories (an unknown visibility refuses, with the
 reason), and a version already sent is never sent again.
 
-A release that reaches nobody is not a quiet success. `outcome: nobody`
-adds an `alert:` line and exits 3, so the release worker has to report it.
+A list that could not reach anyone is not a quiet success. When it is
+missing, unreadable, empty, all malformed or all opted out, `outcome:
+nobody` adds an `alert:` line and exits 3. When subscribers' own `tools=`
+lists exclude the tool, that is `outcome: filtered (intended)`, exit 0.
 
 Nothing the script prints or stores contains an address. Dry-run
 writes nothing.
@@ -83,7 +85,7 @@ HANDOVER_INSTRUCTION = "Report this block to the Jevons Overseer, who sends it."
 EXIT_NOBODY = 3
 NOBODY_ALERT = (
     "alert: NOTICE NOT SENT, nobody was told about this release. Report it. "
-    "A tools= filter or opt-out may be deliberate: do not edit either list to change this."
+    "Do not edit the subscriber or opt-out list to change this."
 )
 BODY_BEGIN = "----- BODY -----"
 BODY_END = "----- END BODY -----"
@@ -503,10 +505,10 @@ def nobody_reason(lines: list[SubscriberLine]) -> str | None:
     recipients = [line for line in lines if line.kind == "recipient"]
     if recipients:
         return None
-    if malformed(lines) and not filtered(lines):
-        return "every subscriber line is malformed"
-    if malformed(lines) or filtered(lines) or any(line.kind == "optedout" for line in lines):
-        return "no recipient for this release"
+    if malformed(lines):
+        return "every subscriber line is malformed" if len(malformed(lines)) == len(lines) else "no recipient for this release"
+    if any(line.kind == "optedout" for line in lines):
+        return "every subscriber has opted out"
     return "no valid subscribers"
 
 
@@ -772,12 +774,12 @@ def require_message(cfg: argparse.Namespace) -> tuple[str, str, str] | None:
     return notes, cfg.release_url, cfg.upgrade
 
 
-def load(cfg: argparse.Namespace, tool: str, version: str) -> tuple[list[SubscriberLine], str] | None:
+def load(cfg: argparse.Namespace, tool: str, version: str) -> tuple[list[SubscriberLine], str] | int:
+    """The list and state directory, or the exit status once a bad list is reported."""
     try:
         lines, warning = read_subscribers(cfg.subscribers, tool)
     except ListError as exc:
-        fail(exc.reason)
-        return None
+        return emit(["outcome: nobody", f"reason: {exc.reason}"])
     warn(warning)
     return lines, release_dir(cfg.state_dir, tool, version)
 
@@ -797,6 +799,9 @@ def handoff_waiting(directory: str, pending: list[SubscriberLine]) -> list[str] 
 def outcome_for_quiet(lines: list[SubscriberLine], pending, sent, uncertain) -> list[str] | None:
     reason = nobody_reason(lines)
     if reason is not None:
+        # A line its own tools= list filtered could receive notices: intended.
+        if filtered(lines):
+            return ["outcome: filtered (intended)", *list_summary(lines)]
         return ["outcome: nobody", f"reason: {reason}", *list_summary(lines)]
     if pending:
         return None
@@ -821,8 +826,8 @@ def cmd_dry_run(cfg: argparse.Namespace, tool: str, version: str) -> int:
         return 0
     notes, url, upgrade = built
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     facts = read_facts(directory) if os.path.isdir(directory) else {}
     pending, _sent, _uncertain = bucket(lines, facts)
@@ -844,7 +849,7 @@ def cmd_dry_run(cfg: argparse.Namespace, tool: str, version: str) -> int:
         *list_summary(lines),
     ]
     if reason:
-        out.insert(1, f"reason: {reason}")
+        out.insert(1, "reason: filtered (intended)" if filtered(lines) else f"reason: {reason}")
     if to_send:
         out.extend(["subject: " + subject, BODY_BEGIN, body.rstrip("\n"), BODY_END])
     return emit(out)
@@ -852,8 +857,8 @@ def cmd_dry_run(cfg: argparse.Namespace, tool: str, version: str) -> int:
 
 def cmd_pending(cfg: argparse.Namespace, tool: str, version: str) -> int:
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     facts = read_facts(directory) if os.path.isdir(directory) else {}
     pending, _sent, _uncertain = bucket(lines, facts)
@@ -871,8 +876,8 @@ def cmd_mark_sent(cfg: argparse.Namespace, tool: str, version: str) -> int:
     except ValueError:
         return emit(["outcome: refused", "reason: --lines must be line numbers"])
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     by_number = {line.number: line for line in lines}
     facts = read_facts(directory) if os.path.isdir(directory) else {}
@@ -912,8 +917,8 @@ def cmd_mark_sent(cfg: argparse.Namespace, tool: str, version: str) -> int:
 
 def cmd_settle(cfg: argparse.Namespace, tool: str, version: str) -> int:
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     if not os.path.isdir(directory):
         return emit(["outcome: settled", "uncertain: 0"])
@@ -950,8 +955,8 @@ def cmd_send(cfg: argparse.Namespace, tool: str, version: str, sender: str) -> i
         return 0
     notes, url, upgrade = built
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     subject = subject_for(tool, version)
     body = message_body(notes, url, upgrade, tool)
@@ -1031,8 +1036,8 @@ def cmd_handoff(cfg: argparse.Namespace, tool: str, version: str, why: str) -> i
         return 0
     notes, url, upgrade = built
     loaded = load(cfg, tool, version)
-    if loaded is None:
-        return 0
+    if isinstance(loaded, int):
+        return loaded
     lines, directory = loaded
     subject = subject_for(tool, version)
     body = message_body(notes, url, upgrade, tool)
