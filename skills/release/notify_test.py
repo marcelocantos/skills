@@ -690,7 +690,7 @@ class NotifyTest(unittest.TestCase):
         self.subs.write_bytes(b"\xff\xfe")
         code, out = self.run_notify(self.base("--sender", "none"))
         self.assertEqual(code, notify.EXIT_NOBODY, out)
-        self.assertIn("outcome: failed", out)
+        self.assertIn("outcome: nobody", out)
         self.assertIn("not valid utf-8", out)
         self.assertNotIn("Traceback", out)
         self.assertNotIn("UnicodeDecodeError", out)
