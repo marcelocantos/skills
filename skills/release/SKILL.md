@@ -18,7 +18,7 @@ End-to-end skill for cutting a release of an existing project. Covers discovery,
 - **Versioning (HARD HALT — global Hard rule #6)**: Semantic versioning (`vMAJOR.MINOR.PATCH`). All releases bump MINOR (reset PATCH to 0). **Never select a MAJOR or PATCH version yourself, under any circumstances** — bugfixes, hotfixes, and tiny tweaks all ship as minor. The only exception is a version the user named *verbatim in this conversation*; inferring "this is small, so patch" is the exact rationalisation this rule forbids. If the version about to be written has PATCH ≠ 0 or bumps MAJOR and the user did not name that exact version this conversation → **STOP, do not proceed** — it is an error, not a judgement call.
 - **Pre-1.0 → 1.0 gate**: A 1.0 release locks in a backwards-compatibility contract — after 1.0, breaking changes require forking the project (e.g., `foo` → `foo2`, see Phase B.3) rather than a major bump. The agent writes and maintains `## 1.0 judgment` in `STABILITY.md`. That section is the agent's evaluation of whether a later change would force a fork. Think about two qualities. Expandability: a not-yet-seen requirement met by addition, without revising a promise. Closure over the domain: the risk that an unmapped part of the domain later forces a breaking change — a kind of situation not yet seen that the locked contract could not absorb. Missing features that can still be added are a separate, lesser concern. Record each concern that would force a fork, or record that neither quality raises one. The owner does not supply this prose. The cut requires that section to be current. Beneath it, the public API must have had **at least 14 days** with no backwards-incompatible change since the last breaking release. Additive changes do not count; a further break resets the clock. The window keeps the judgment aimed at a contract that has been still, and it says nothing about the coming year. Stability levels, gaps, and bug counts remain inputs and do not pass the gate on their own. The check is B.3a. Catalogue maintenance and the standing review are `/stability`.
 - **Tag ownership**: The release tag is created **once** by `gh release create` locally. CI workflows must **never** create tags or releases — they only build artifacts and upload them to the existing release.
-- **Shipping path (HARD — default is gated push, not a PR)**: Read `# shipping_path` from `discover.sh`. **`gated-push` is the norm** — commit release prep on the default branch, run the local gate, `git push origin <default>`, then `gh release create`. Do **not** open a release-prep PR, do **not** wait on GHA *test* jobs, do **not** run `merge.sh`. **`pr-fallback` is the exception** — Health-Management-Systems, minicadesmobile, arr-ai, third-party forks, and any `*/homebrew-tap` repo (plus an explicit `release_shipping: pr` in AGENTS.md / CLAUDE.md). Only on `pr-fallback` does this skill use a feature branch, PR, `gh pr checks`, and `merge.sh`. Inbound contributor PRs on public include-set repos stay possible; this skill never treats an inbound PR as the owner release path.
+- **Shipping path (HARD — default is gated push, not a PR)**: Read `# shipping_path` from `discover.sh`. **`gated-push` is the norm** — commit release prep on the default branch, run the local gate, `~/.claude/skills/release/discover.sh --checked git push origin <default>`, then `gh release create`. Do **not** open a release-prep PR, do **not** wait on GHA *test* jobs, do **not** run `merge.sh`. **`pr-fallback` is the exception** — Health-Management-Systems, minicadesmobile, arr-ai, third-party forks, and any `*/homebrew-tap` repo (plus an explicit `release_shipping: pr` in AGENTS.md / CLAUDE.md). Only on `pr-fallback` does this skill use a feature branch, PR, `gh pr checks`, and `merge.sh`. Inbound contributor PRs on public include-set repos stay possible; this skill never treats an inbound PR as the owner release path.
 - **Declaring the posture (same key as `/push`)**: a repo states it ships owner work to the default branch by putting `- pr-workflow: skip` under `override:` in its `## Gates` section (`AGENTS.md`, else `CLAUDE.md`). That block is the only declaration site for shipping posture — do not invent a new file or key. `discover.sh` folds it into `# shipping_path`; precedence is `release_shipping:` (explicit, wins) → `pr-workflow: skip` → the owner/exclude-set heuristic, except that a fork or a `*/homebrew-tap` repo stays `pr-fallback` regardless (the owner does not own the upstream). For most owner repos the declaration and the heuristic agree — the declaration is what makes it *stated* rather than inferred, and it is what a shared-org repo (arr-ai, …) needs in order to ship this way at all.
 
 ## Parallelization
@@ -40,6 +40,26 @@ Collect B.7's background result before committing the version bump and pushing �
 **Phase C Go-submodule tags run in parallel with `gh run watch` on `release.yml`.** They touch disjoint state. Do **not** wait on test.yml / specs.yml as a release gate.
 
 ## Invocation
+
+**Confidentiality needs the owner's fingerprint.** Discovery runs
+`confidential-check` before showing commit subjects; a hit there is only
+reported, and nothing is shown. In the checkout of the exact commit to
+publish, run **every** push, merge and tag through the same guard, including
+Phase B branches, generated files, release scripts, taps, submodule tags,
+retries and held releases. Prefix the command and its arguments with
+`~/.claude/skills/release/discover.sh --checked`. The guard runs
+`confidential-check --action push|tag|release` (chosen from the command)
+**before** the command runs, and executes it only on success with a clean
+tracked tree. Never from a pre-push hook: a hit waits up to ten minutes for
+the owner, and the connection a push opens would not survive that. On a hit
+the checker asks for a step-up: a fingerprint on one of the owner's pads,
+approving exactly this repo, commit and set of matches. Push that commit by
+its hash; a different commit, or a retry after a refusal within thirty
+minutes, asks again or is refused. A previous scan, gate or approval never
+substitutes for it. On a refusal, no answer, a missing checker or service,
+or a scan error, halt immediately. Report only locations or commit IDs.
+Correct the cause locally and retry through the guard. Never print matching
+text or proceed on confirmation alone.
 
 The user runs `/release`, or an Overseer brief names a repo in the
 notify set defined in shared AGENTS.md and identifies the commit whose
@@ -113,7 +133,7 @@ make release-inflight
 - `ALLOW_VERSION_BUMP=1` exists for the owner to type in their own words. The
   skill never sets it, and "the user asked for a release" is not that.
 
-Why this is a hard stop: on 2026-09-12 "let's go for a release" on
+Why the version in flight is a hard stop: on 2026-09-12 "let's go for a release" on
 stock-car-racing was executed as `bump-version` → 3.26 while 3.25 was still
 on TestFlight / Play internal and every Slack ticket was numbered 3.25.
 Unwinding it cost a rebuild, a stray TestFlight build that the API key could
@@ -448,7 +468,7 @@ B.5 (release notes), B.6 (release.yml creation), and B.7 (local gate / tests) **
 3. When the gate-run notification arrives, fold its result into B.7.
 4. Only after all three substeps are settled do you commit the bundled release-prep changes.
    - **gated-push:** commit on the default branch. Do **not** open a PR. Push happens in Phase C (so a held-tag deferral can stop after local commits without having pushed).
-   - **pr-fallback only:** push a feature branch and open a PR. **Name the PR for its contents — not the version** (squash title becomes the master commit message). No `Release` prefix and no version in the title — e.g. `TODO discovery covers all known roots`. Version lives on the tag / `gh release create --title`.
+   - **pr-fallback only:** run `~/.claude/skills/release/discover.sh --checked git push -u origin HEAD` on the feature branch and open a PR. **Name the PR for its contents — not the version** (squash title becomes the master commit message). No `Release` prefix and no version in the title — e.g. `TODO discovery covers all known roots`. Version lives on the tag / `gh release create --title`.
 
 If any of the three fail, halt Phase B. See the Parallelization section.
 
@@ -596,7 +616,7 @@ Enforce the project's delivery gates before releasing.
 
 ```
 # pr-fallback only:
-~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>
+~/.claude/skills/release/discover.sh --checked ~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>
 ```
 
 #### B.8: End-of-Phase-B report and decision point
@@ -641,8 +661,8 @@ and cross-provider approval cover the tree to be shipped, including any
 release-prep changes. Apply this check again before tagging if HEAD changed.
 
 1. **Land on the default branch:**
-   - **gated-push:** Ensure HEAD is the default branch with release-prep commits. Apply the push and tag reconfirmation rules above and check that Phase B's local gate passed. Run `git push origin <default>` with hooks enabled. If a hook refuses the push, fix the issue and recheck the gate before retrying.
-   - **pr-fallback only:** Squash-merge via `~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>`. Bypassed-check / post-merge CI reporting from the old PR flow applies only here — and only as post-hoc signal, not as the owner gate.
+   - **gated-push:** Ensure HEAD is the default branch with release-prep commits. Apply the push and tag reconfirmation rules above and check that Phase B's local gate passed. Run `~/.claude/skills/release/discover.sh --checked git push origin <default>` with hooks enabled. If a hook refuses the push, fix the issue and recheck the gate before retrying.
+   - **pr-fallback only:** Squash-merge via `~/.claude/skills/release/discover.sh --checked ~/.claude/skills/push/merge.sh <pr-number> master <feature-branch>`. Bypassed-check / post-merge CI reporting from the old PR flow applies only here — and only as post-hoc signal, not as the owner gate.
 
    In the held-release case, stop after this step and report plainly; pick up at step 3a where the repo has one, otherwise step 5, when authorisation arrives.
 
@@ -669,7 +689,7 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
    - else `cv release-dist`,
    - else `scripts/release-package.sh <ver-without-v>`.
    Confirm `dist/<project>-<ver>-*.tar.gz` exist. These are the assets for step 5.
-   If B.1 identified a committed dist generation target (e.g., amalgamated headers via `make dist`) that dirties the tree, commit those on `master` and push before tagging. `dist/*.tar.gz` from `release-package.sh` is gitignored — do not commit it.
+   If B.1 identified a committed dist generation target (e.g., amalgamated headers via `make dist`) that dirties the tree, commit those on `master` and run `~/.claude/skills/release/discover.sh --checked git push origin master` before tagging. `dist/*.tar.gz` from `release-package.sh` is gitignored — do not commit it.
 
 4a. **Pre-tag dry-run of `release.yml` (only when it builds macOS artefacts via project scripts)**: If `release.yml` builds artefacts on macOS by running a project shell script (a `build-libs.sh`, a packaging script, or any non-trivial `run:` step — as opposed to a pure `go build` / `cargo build` matrix), dispatch its `workflow_dispatch` dry-run and confirm the **macOS** job is green **before** creating the tag:
    ```bash
@@ -681,11 +701,11 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
 
 5. **Create the release**: Use `gh release create` which both tags and creates the release. When `# artifact_builder` is `local`, attach the tarballs from step 4:
    ```bash
-   gh release create <version> --title "<version>" --notes-file <notes-file> dist/*.tar.gz
+   ~/.claude/skills/release/discover.sh --checked gh release create <version> --title "<version>" --notes-file <notes-file> dist/*.tar.gz
    ```
    When `# artifact_builder` is `gha`, create the release without assets and let `release.yml` upload them:
    ```bash
-   gh release create <version> --title "<version>" --notes-file <notes-file>
+   ~/.claude/skills/release/discover.sh --checked gh release create <version> --title "<version>" --notes-file <notes-file>
    ```
    The GHA path triggers `release.yml` (artifact build, and the homebrew-releaser job only when `homebrew_publisher` is `homebrew-releaser`). The local path has no workflow to watch.
 
@@ -726,8 +746,8 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
    Go module so that `go get` can resolve them. For a module at path
    `go/sqlpipe` and release version `v0.11.0`, create and push:
    ```bash
-   git tag go/sqlpipe/<version> <version>
-   git push origin go/sqlpipe/<version>
+   ~/.claude/skills/release/discover.sh --checked git tag go/sqlpipe/<version> <version>
+   ~/.claude/skills/release/discover.sh --checked git push origin go/sqlpipe/<version>
    ```
    Also update the Go module's version constants (if any) to match the
    release version during the Phase 2 version bump.
@@ -739,7 +759,7 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
    gh run list --workflow=release.yml --limit=1
    gh run watch <run-id>
    ```
-   **8a. tapper publish (when `homebrew_publisher` is `tapper`)**: once the release carries its tarballs (CI green, or uploaded locally), publish the formula from the dev Mac: run the project's target if it has one (`make release-tap`, `cv release-tap`, `scripts/release-tap.sh <tag>`), else `tapper push --version <tag>` in the repo root. A `missing token` error means `tapper token import-gh`; a 403 on the tap means the token lacks push on `homebrew_tap_repo`. **tapper runs homebrew-releaser in a container, so it needs a running Docker daemon** — after a reboot that often means OrbStack/Docker Desktop has not been started, and the error names the socket path.
+   **8a. tapper publish (when `homebrew_publisher` is `tapper`)**: once the release carries its tarballs (CI green, or uploaded locally), publish the formula from the dev Mac: run the project's target through the guard (`~/.claude/skills/release/discover.sh --checked make release-tap`, `~/.claude/skills/release/discover.sh --checked cv release-tap`, `~/.claude/skills/release/discover.sh --checked scripts/release-tap.sh <tag>`), else `~/.claude/skills/release/discover.sh --checked tapper push --version <tag>` in the repo root. A `missing token` error means `tapper token import-gh`; a 403 on the tap means the token lacks push on `homebrew_tap_repo`. **tapper runs homebrew-releaser in a container, so it needs a running Docker daemon** — after a reboot that often means OrbStack/Docker Desktop has not been started, and the error names the socket path.
 
    **Branch on the exit status, never on the output — and never through a pipe.** This is the one step in the whole skill where a missed failure is silent: by the time it runs the release and its assets are already published, so nothing downstream contradicts you. `brew update` then serves the *previous* formula, `brew upgrade` installs the *previous* version, and the run reports the new one as shipped. Piping the command into `tail`/`grep` for brevity makes `$?` the pager's status, which is 0 even when the publish failed:
 
@@ -748,7 +768,7 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
    ./scripts/release-tap.sh | tail -4
 
    # RIGHT — status decides, output is kept for diagnosis
-   if ! ./scripts/release-tap.sh >/tmp/tap.log 2>&1; then
+   if ! ~/.claude/skills/release/discover.sh --checked ./scripts/release-tap.sh >/tmp/tap.log 2>&1; then
      echo "tap publish FAILED — do not install; release is published but the formula is not:" >&2
      tail -20 /tmp/tap.log >&2
      exit 1
@@ -836,40 +856,86 @@ release-prep changes. Apply this check again before tagging if HEAD changed.
     **Local publish scripts** (e.g. bullseye `scripts/release-publish.sh`) should embed the supervised restart and port/process check so `make release` cannot report success on a stale daemon.
 
 10b. **Notify subscribers.** After the release exists and the step 10
-    report is ready. This never decides whether the release succeeded.
-    One message per subscriber for this tool and version. A second run
-    sends nothing.
+    report is ready. This never decides whether the release succeeded,
+    but a notice that reached nobody must be reported as a failure.
+    Quote every value you substitute. One notice per recipient for this
+    tool and version; a recipient is told only after a sent fact exists.
 
     ```bash
     log=$(mktemp -t release-notify.XXXXXX)
     ~/.claude/skills/release/notify.py \
-      --tool <project> \
-      --version <version> \
-      --notes-file <notes-file> \
-      --release-url <release-url> \
-      --upgrade '<upgrade-command>' \
-      >"$log" 2>&1 || true
+      --tool "<project>" \
+      --version "<version>" \
+      --notes-file "<notes-file>" \
+      --release-url "<release-url>" \
+      --upgrade "<upgrade-command>" \
+      >"$log" 2>&1
+    rc=$?
     cat "$log"
+    echo "notify exit: $rc"
     rm -f "$log"
     ```
 
     `<upgrade-command>` is the one command from step 10:
     `brew upgrade <tap-owner>/tap/<project>` when a tap exists,
     otherwise the `go install` or `npm install -g` command for that
-    release. One command, not one per platform.
+    release. One command, not one per platform. Keep it inside the
+    quotes above.
 
-    If the log contains a block between `===== RELEASE NOTIFY =====`
-    and `===== END RELEASE NOTIFY =====`, paste that block verbatim
-    into the final report. Subscribers have not been told. The Jevons
-    Overseer sends from that block. Do not send it yourself, and do
-    not add addresses to the report.
+    The log starts with one address-free `outcome:` line. Paste that
+    line into the final report. Paste the block as well when the
+    outcome is `block`. Do not add an address to the report.
 
-    If the log says `already-sent: yes`, the notice was already sent.
-    Do not paste a new block and do not ask the Overseer to send again.
+    - `outcome: sent` — the notice went out by itself and was
+      verified (address, subject and body as built, message id
+      returned). No approval step exists: a release notice to the
+      subscriber list is sent automatically at the end of every
+      release (owner decision, 22 Dec 2026). The sender is the owner's
+      Gmail connector through one `claude -p` call; no new credential.
+    - `outcome: refused` — a correctness guard stopped the notice, with
+      the reason on the next line: the notice or its links name a
+      repository that is not public (or whose visibility could not be
+      confirmed), or it contains a subscriber address. Fix the cause
+      and run step 10b again. Never bypass it with `--repo-check off`.
+    - `outcome: block` — no sender could start (`claude` is not on the
+      PATH, or `--sender none`), so subscribers have not been told. The
+      `reason:` line says why. The email body is only the text between
+      `----- BODY -----` and `----- END BODY -----`. The Jevons
+      Overseer sends it, then runs `notify.py --pending` and records
+      the result with `notify.py --mark-sent --lines`. Do not send it
+      yourself.
+    - **Opt-outs.** Each notice ends with `reply "unsubscribe"`. Opt-outs
+      live per tool in `~/.config/release/optout` (`<address> <tool>[,<tool>|*]`)
+      and the sender refuses to address anyone listed for that tool. When
+      a recipient asks to stop, record it at once with
+      `notify.py --add-optout <address> <tool|*>`. Replies are not
+      scanned automatically.
+    - `outcome: handoff-waiting` — a handoff is already with the
+      Overseer. Do not paste a second block.
+    - `outcome: already-complete` — every current recipient has a
+      sent fact.
+    - `outcome: partly-sent` — counts only, with a `reason:`. A
+      `failed-lines:` send recorded nothing and is retried by the next
+      run. An `unverified-lines:` send may have gone out and is never
+      resent (see `outcome: uncertain`).
+    - `outcome: nobody` (exit 3) — the notice reached no one. This is
+      a failed notice, not a quiet success. The final report must carry
+      its own line, `NOTICE NOT SENT: <project> <version>`, with the
+      `reason:`, any `filtered-lines:`, `opted-out-lines:` or
+      `malformed-lines:`. A filter or opt-out may be the owner's
+      choice: never edit the list or the opt-out file to make the
+      notice go out. The release itself still stands.
+    - `outcome: failed` — the notice failed, with a reason that has
+      no address.
+    - `outcome: in-progress` — another run holds this release.
+    - `outcome: uncertain` — a previous run died mid-send. The log
+      gives two commands (`--settle delivered` and `--settle again`).
+      Do not send those recipients again yourself.
 
-    `|| true` is required here and only here: a missing sender, an
-    empty list, or a send failure is news in the report, and must not
-    fail the release. The log is what keeps a miss from being silent.
+    A non-zero `notify exit:` does not fail or undo the release, and
+    never justifies a second release. A missing sender, an empty list,
+    a failed send, or a script failure is news in the report. The log
+    and exit status are what keep a miss from being silent.
 
 11. **Clean the tree**: If `bullseye.yaml` is dirty, run
     `~/.claude/skills/release/finalize.sh <version>` to commit it

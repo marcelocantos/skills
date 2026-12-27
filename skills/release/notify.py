@@ -1,56 +1,92 @@
 #!/usr/bin/env python3
 """Tell each release subscriber, once, that a tool version shipped.
 
-The subscriber file is the only list of recipients. The body is built
-once and contains no address. Each send has exactly one To and no Cc
-or Bcc. A directory created with mkdir, one per tool and version, is
-the record that a real send was attempted; if it exists, this run
-sends nothing.
+The record is one fact per release and recipient, written only after
+that recipient's message was accepted. "Already sent" means every
+current recipient for this release has a sent fact. A directory is
+not that fact.
 
-A failure to send is printed and does not change the exit status, so a
-release is not failed or held by this step. A dry-run prints the
-messages and writes nothing.
+Facts live under the state directory, one file per recipient, named
+by a hash of the lowercased address. The file holds a state (`sending`
+or `sent`) and a time. It never holds the address. No fact means
+pending. A `sending` fact left by a run that died is uncertain: it is
+counted, not resent, and two commands settle it.
 
-When no sender is signed in, the default is a hand-over: send nothing,
-write no claim, and print one block a releasing agent pastes to the
-Jevons Overseer. The block carries a count, never an address. After
-the Overseer has sent, `--mark-sent` writes the claim a real send
-would have written, so a later sender sends nothing.
+A run that sends or hands off holds an exclusive lock on that release
+for its whole length. A second run says another run is in progress
+and does nothing else.
 
-The gws path stays behind `--sender gws`, and behind `--sender auto`
-once gws is signed in.
+Sender "auto" sends by itself. It uses gws when asked for, otherwise
+the owner's Gmail connector through one `claude -p` call (no new
+credential: the connector is already the owner's). The send is checked
+afterwards: the connector call must show exactly the address, subject
+and body this script built, and return a message id. A call that sent
+but cannot be verified leaves a `sending` fact (uncertain, never
+resent) and says so.
 
-Already sent: ~/.local/state/release-notify/<tool>/<version>/
+Only when no sender can start (no `claude` on the PATH, sender none)
+does the run print one block for the Jevons Overseer and record that a
+handoff was issued; the block says why. It does not record a sent
+fact. A later run, while that handoff is outstanding, does not print a
+second block, and a signed-in sender does not start.
+
+Guards about correctness, not approval: the notice and its links may
+name only public repositories (an unknown visibility refuses, with the
+reason), and a version already sent is never sent again.
+
+A release that reaches nobody is not a quiet success. `outcome: nobody`
+adds an `alert:` line and exits 3, so the release worker has to report it.
+
+Nothing the script prints or stores contains an address. Dry-run
+writes nothing.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 
 DEFAULT_SUBSCRIBERS = os.path.expanduser("~/.config/release/subscribers")
 DEFAULT_STATE = os.path.expanduser("~/.local/state/release-notify")
+SCRIPT = os.path.abspath(__file__)
 
 _COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$")
 _EMAIL = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-_SECRET = re.compile(r"(ya29\.[0-9A-Za-z._-]+|Bearer\s+)\S*")
-
-UNSUBSCRIBE = "To stop receiving these, ask Marcelo."
-HANDOVER_BEGIN = "===== RELEASE NOTIFY ====="
-HANDOVER_END = "===== END RELEASE NOTIFY ====="
-HANDOVER_INSTRUCTION = "Report this block to the Jevons Overseer, who sends it."
-
 _HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
 _ULIST = re.compile(r"^[-*+]\s+(.*)$")
 _OLIST = re.compile(r"^(\d+)[.)]\s+(.*)$")
 _RULE = re.compile(r"^([-*_])\1{2,}\s*$")
+_NOTIFIED = re.compile(r"(?m)^notified:")
+
+DEFAULT_OPTOUT_NAME = "optout"
+
+
+def unsubscribe_text(tool: str) -> str:
+    return f'To stop getting {tool} announcements, reply "unsubscribe". Other tools are unaffected.'
+HANDOVER_BEGIN = "===== RELEASE NOTIFY ====="
+HANDOVER_END = "===== END RELEASE NOTIFY ====="
+HANDOVER_INSTRUCTION = "Report this block to the Jevons Overseer, who sends it."
+EXIT_NOBODY = 3
+NOBODY_ALERT = (
+    "alert: NOTICE NOT SENT, nobody was told about this release. Report it. "
+    "A tools= filter or opt-out may be deliberate: do not edit either list to change this."
+)
+BODY_BEGIN = "----- BODY -----"
+BODY_END = "----- END BODY -----"
 
 
 class UsageError(Exception):
@@ -61,9 +97,22 @@ class SendError(Exception):
     pass
 
 
-def redact(text: str) -> str:
-    text = _SECRET.sub(r"\1[redacted]", text)
-    return " ".join(text.split())[:400]
+class SentUnverified(SendError):
+    """The connector reported a send, but what it sent cannot be confirmed.
+
+    The message may have gone out, so the caller keeps the `sending` fact.
+    """
+
+
+GMAIL_SEND_TOOL = "mcp__claude_ai_Gmail__send_message"
+CLAUDE_MIN_TIMEOUT = 120.0
+_REPO_URL = re.compile(r"https?://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)")
+
+
+class ListError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def normal_version(raw: str) -> str:
@@ -82,8 +131,15 @@ def normal_tool(raw: str) -> str:
     return tool
 
 
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def digest(email: str) -> str:
+    return hashlib.sha256(email.lower().encode("utf-8")).hexdigest()
+
+
 def strip_inline(text: str) -> str:
-    """Drop Markdown that a plain-text mailer would show as punctuation."""
     text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
     text = text.replace("**", "").replace("__", "")
@@ -94,7 +150,6 @@ def strip_inline(text: str) -> str:
 
 
 def plain_notes(notes: str) -> str:
-    """Headings become capitalised lines. Lists stay indented text."""
     out: list[str] = []
     for line in notes.splitlines():
         stripped = line.strip()
@@ -120,38 +175,18 @@ def plain_notes(notes: str) -> str:
             out.append(f"  {numbered.group(1)}. {body}")
             continue
         out.append(strip_inline(line).rstrip())
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
-    return text
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
-def message_body(notes: str, url: str, upgrade: str) -> str:
-    """Plain text the recipient reads. No address is an input."""
+def message_body(notes: str, url: str, upgrade: str, tool: str) -> str:
     parts = []
     cleaned = plain_notes(notes)
     if cleaned:
         parts.append(cleaned)
     parts.append(url.strip())
     parts.append("Upgrade:\n" + upgrade.strip())
-    parts.append(UNSUBSCRIBE)
+    parts.append(unsubscribe_text(tool))
     return "\n\n".join(parts) + "\n"
-
-
-def format_handover(count: int, subject: str, body: str, note: str | None = None) -> str:
-    """One block, with a count and no address, for the Overseer to send."""
-    lines = [
-        HANDOVER_BEGIN,
-        "Subscribers have NOT been notified.",
-        f"subscribers: {count}",
-    ]
-    if note:
-        lines.append(f"note: {note}")
-    lines.append(f"subject: {subject}")
-    lines.append("")
-    lines.append(body.rstrip("\n"))
-    lines.append("")
-    lines.append(HANDOVER_INSTRUCTION)
-    lines.append(HANDOVER_END)
-    return "\n".join(lines) + "\n"
 
 
 def subject_for(tool: str, version: str) -> str:
@@ -159,7 +194,6 @@ def subject_for(tool: str, version: str) -> str:
 
 
 def rfc822(to: str, subject: str, body: str) -> bytes:
-    """One recipient. There is no Cc, Bcc, or address list to attach."""
     if not _EMAIL.match(to):
         raise UsageError(f"refusing to address {to!r}")
     msg = EmailMessage()
@@ -169,185 +203,396 @@ def rfc822(to: str, subject: str, body: str) -> bytes:
     return msg.as_bytes()
 
 
-def parse_subscribers(text: str) -> tuple[list[tuple[str, frozenset[str]]], list[str]]:
-    """Return (subscribers, skipped lines).
+class SubscriberLine:
+    def __init__(self, number: int, kind: str, email: str | None, tools: frozenset[str]) -> None:
+        self.number = number
+        self.kind = kind  # recipient, filtered, malformed
+        self.email = email
+        self.tools = tools
+        self.digest = digest(email) if email else ""
 
-    One address per line. Further words are tool names. No words means
-    every tool. Duplicate addresses collapse to one recipient.
-    """
-    merged: dict[str, tuple[str, frozenset[str]]] = {}
-    order: list[str] = []
-    skipped: list[str] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+
+def parse_subscribers(text: str, tool: str) -> list[SubscriberLine]:
+    found: list[SubscriberLine] = []
+    for number, line in enumerate(text.splitlines(), 1):
         raw = line.split("#", 1)[0].strip()
         if not raw:
             continue
         parts = raw.split()
         email = parts[0]
         if not _EMAIL.match(email):
-            skipped.append(f"line {lineno}: not an address")
+            found.append(SubscriberLine(number, "malformed", None, frozenset()))
             continue
-        tools = frozenset(part.lower() for part in parts[1:])
-        bad = [name for name in tools if not _COMPONENT.match(name)]
-        if bad:
-            skipped.append(f"line {lineno}: bad tool name")
+        if len(parts) == 1:
+            found.append(SubscriberLine(number, "recipient", email, frozenset()))
             continue
-        key = email.lower()
-        if key not in merged:
-            merged[key] = (email, tools)
-            order.append(key)
-            continue
-        prev_email, prev_tools = merged[key]
-        if not prev_tools or not tools:
-            combined: frozenset[str] = frozenset()
-        else:
-            combined = prev_tools | tools
-        merged[key] = (prev_email, combined)
-    return [merged[key] for key in order], skipped
+        if len(parts) == 2 and parts[1].startswith("tools="):
+            names = [name for name in parts[1][len("tools=") :].split(",") if name]
+            if names and all(_COMPONENT.match(name) for name in names):
+                tools = frozenset(name.lower() for name in names)
+                kind = "recipient" if tool in tools else "filtered"
+                found.append(SubscriberLine(number, kind, email, tools))
+                continue
+        found.append(SubscriberLine(number, "malformed", None, frozenset()))
+    return found
 
 
-def load_subscribers(path: str) -> tuple[list[tuple[str, frozenset[str]]], list[str], str | None]:
-    """Return (subscribers, skipped, problem). problem is set when the file cannot be read."""
+def optout_path_for(subscribers: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(subscribers)), DEFAULT_OPTOUT_NAME)
+
+
+def read_optouts(path: str, tool: str) -> set[str]:
+    """Digests of addresses that opted out of this tool. A line is
+    `<address> <tool>[,<tool>...]`; `*` opts out of every tool. A missing
+    file means nobody has opted out; an unreadable one refuses the send."""
     if not os.path.exists(path):
-        return [], [], f"subscribers file missing: {path}"
+        return set()
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ListError("opt-out list unreadable") from exc
+    gone: set[str] = set()
+    for line in text.splitlines():
+        parts = line.split("#", 1)[0].split()
+        if len(parts) != 2 or not _EMAIL.match(parts[0]):
+            continue
+        names = {name.lower() for name in parts[1].split(",") if name}
+        if "*" in names or tool in names:
+            gone.add(digest(parts[0]))
+    return gone
+
+
+def add_optout(path: str, email: str, tool: str) -> None:
+    if not _EMAIL.match(email):
+        raise UsageError("not an email address")
+    tool = "*" if tool == "*" else normal_tool(tool)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(f"{email} {tool}  # {time.strftime('%Y-%m-%d')}\n")
+
+
+def read_subscribers(path: str, tool: str) -> tuple[list[SubscriberLine], str | None]:
+    """Return (lines, mode warning). Never changes the file mode."""
+    if not os.path.exists(path):
+        raise ListError("subscriber list missing")
     if not os.path.isfile(path):
-        return [], [], f"subscribers path is not a file: {path}"
+        raise ListError("subscriber list is not a file")
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    warning = None
+    if mode & 0o077:
+        warning = "warning: subscriber list mode is looser than 600"
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
+        with open(path, "rb") as handle:
+            data = handle.read()
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ListError("subscriber list is not valid utf-8") from exc
     except OSError as exc:
-        return [], [], f"subscribers file unreadable: {exc}"
-    subscribers, skipped = parse_subscribers(text)
-    return subscribers, skipped, None
+        raise ListError("subscriber list unreadable") from exc
+    lines = parse_subscribers(text, tool)
+    gone = read_optouts(optout_path_for(path), tool)
+    for line in lines:
+        if line.kind == "recipient" and line.digest in gone:
+            line.kind = "optedout"
+    return lines, warning
 
 
-def select(
-    subscribers: list[tuple[str, frozenset[str]]], tool: str
-) -> tuple[list[str], list[str]]:
-    wanted: list[str] = []
-    filtered: list[str] = []
-    for email, tools in subscribers:
-        if not tools or tool in tools:
-            wanted.append(email)
-        else:
-            filtered.append(email)
-    return wanted, filtered
-
-
-def inside(root: str, path: str) -> bool:
-    root_real = os.path.realpath(root)
-    path_real = os.path.realpath(path)
+def release_dir(state_dir: str, tool: str, version: str) -> str:
+    root = os.path.realpath(state_dir)
+    leaf = os.path.realpath(os.path.join(root, tool, version))
     try:
-        return os.path.commonpath([root_real, path_real]) == root_real
-    except ValueError:
-        return False
+        if os.path.commonpath([root, leaf]) != root:
+            raise UsageError("refusing to write a state path outside the state dir")
+    except ValueError as exc:
+        raise UsageError("refusing to write a state path outside the state dir") from exc
+    return leaf
 
 
-def existing_report(state_dir: str, tool: str, version: str) -> str | None:
-    """The claim for this tool and version, if a previous run recorded one."""
-    leaf = os.path.join(state_dir, tool, version)
-    if os.path.islink(leaf) or not os.path.isdir(leaf):
-        return None
-    return read_report(leaf)
+def fact_dir(directory: str) -> str:
+    return os.path.join(directory, "facts")
 
 
-def claim(state_dir: str, tool: str, version: str) -> tuple[str, str | None]:
-    """Atomically take the one slot for this tool and version.
-
-    Returns (leaf, prior_report). prior_report is None when this call
-    won the claim. A lost claim returns the recorded report (or a
-    stand-in when the winner has not written one yet) and sends nothing.
-    """
-    if not inside(state_dir, state_dir):
-        raise UsageError(f"state dir {state_dir!r} is not a usable path")
-    os.makedirs(state_dir, mode=0o700, exist_ok=True)
-    os.chmod(state_dir, 0o700)
-    parent = os.path.join(state_dir, tool)
-    if not inside(state_dir, parent):
-        raise UsageError("refusing to write a state path outside the state dir")
-    if os.path.islink(parent):
-        raise UsageError(f"state path for {tool} is a symlink")
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    os.chmod(parent, 0o700)
-    leaf = os.path.join(parent, version)
-    if not inside(state_dir, leaf):
-        raise UsageError("refusing to write a state path outside the state dir")
-    try:
-        os.mkdir(leaf, 0o700)
-    except FileExistsError:
-        return leaf, read_report(leaf)
-    write_report(leaf, "status: in progress\n")
-    return leaf, None
+def read_facts(directory: str) -> dict[str, str]:
+    folder = fact_dir(directory)
+    facts: dict[str, str] = {}
+    if not os.path.isdir(folder):
+        return facts
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                state = handle.readline().strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if state in ("sent", "sending"):
+            facts[name] = state
+    return facts
 
 
-def report_path(leaf: str) -> str:
-    return os.path.join(leaf, "report")
-
-
-def read_report(leaf: str) -> str:
-    path = report_path(leaf)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
-    except OSError:
-        return "status: in progress\n"
-
-
-def write_report(leaf: str, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=leaf, prefix=".report.")
+def write_fact(directory: str, email_digest: str, state: str) -> None:
+    folder = fact_dir(directory)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    path = os.path.join(folder, email_digest)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".fact.")
     try:
         os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
+            handle.write(f"{state}\n{now()}\n")
         os.chmod(tmp, 0o600)
-        os.replace(tmp, report_path(leaf))
+        os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
-    os.chmod(report_path(leaf), 0o600)
+    os.chmod(path, 0o600)
 
 
-def gws_signed_in(binary: str, timeout: float) -> tuple[bool, str]:
+def remove_fact(directory: str, email_digest: str) -> None:
     try:
-        proc = subprocess.run(
-            [binary, "auth", "status"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, redact(str(exc))
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        return False, redact(detail)
+        os.remove(os.path.join(fact_dir(directory), email_digest))
+    except OSError:
+        pass
+
+
+def handoff_path(directory: str) -> str:
+    return os.path.join(directory, "handoff")
+
+
+def read_handoff(directory: str) -> str | None:
     try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return False, "gws auth status was not json"
-    signed_in = bool(
-        data.get("plain_credentials_exists")
-        or data.get("encrypted_credentials_exists")
-        or (data.get("auth_method") not in (None, "", "none"))
+        with open(handoff_path(directory), encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text or None
+
+
+def write_handoff(directory: str, when: str) -> None:
+    path = handoff_path(directory)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".handoff.")
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(when + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+
+
+class ReleaseLock:
+    def __init__(self, directory: str) -> None:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        self.fd = os.open(os.path.join(directory, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held = True
+        except BlockingIOError:
+            self.held = False
+
+    def release(self) -> None:
+        if self.fd is None:
+            return
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(self.fd)
+        self.fd = None
+
+
+def bucket(lines: list[SubscriberLine], facts: dict[str, str]) -> tuple[list, list, list]:
+    pending: list[SubscriberLine] = []
+    sent: list[SubscriberLine] = []
+    uncertain: list[SubscriberLine] = []
+    for line in lines:
+        if line.kind != "recipient":
+            continue
+        state = facts.get(line.digest)
+        if state == "sent":
+            sent.append(line)
+        elif state == "sending":
+            uncertain.append(line)
+        else:
+            pending.append(line)
+    return pending, sent, uncertain
+
+
+def numbers(lines: list[SubscriberLine]) -> str:
+    return ",".join(str(line.number) for line in lines)
+
+
+def unique_pending(pending: list[SubscriberLine]) -> list[SubscriberLine]:
+    seen: set[str] = set()
+    chosen: list[SubscriberLine] = []
+    for line in pending:
+        if line.digest in seen:
+            continue
+        seen.add(line.digest)
+        chosen.append(line)
+    return chosen
+
+
+def malformed(lines: list[SubscriberLine]) -> list[SubscriberLine]:
+    return [line for line in lines if line.kind == "malformed"]
+
+
+def filtered(lines: list[SubscriberLine]) -> list[SubscriberLine]:
+    return [line for line in lines if line.kind == "filtered"]
+
+
+def known_addresses(lines: list[SubscriberLine]) -> list[str]:
+    found = []
+    for line in lines:
+        if line.email:
+            found.append(line.email)
+    return found
+
+
+def contains_address(text: str, addresses: list[str]) -> bool:
+    lowered = text.lower()
+    return any(address.lower() in lowered for address in addresses)
+
+
+def emit(lines: list[str]) -> int:
+    """Print the outcome and return the exit status: 3 when nobody is told."""
+    nobody = bool(lines) and lines[0] == "outcome: nobody"
+    if nobody:
+        lines = [*lines, NOBODY_ALERT]
+    sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+    return EXIT_NOBODY if nobody else 0
+
+
+def fail(reason: str) -> int:
+    return emit(["outcome: failed", f"reason: {reason}"])
+
+
+def warn(warning: str | None) -> None:
+    if warning:
+        print(warning, file=sys.stderr)
+
+
+def list_summary(lines: list[SubscriberLine]) -> list[str]:
+    bad = malformed(lines)
+    skipped = filtered(lines)
+    out = [f"malformed: {len(bad)}", f"filtered: {len(skipped)}"]
+    opted = [line for line in lines if line.kind == "optedout"]
+    if opted:
+        out.append(f"opted-out: {len(opted)}")
+        out.append(f"opted-out-lines: {numbers(opted)}")
+    if bad:
+        out.append(f"malformed-lines: {numbers(bad)}")
+    if skipped:
+        out.append(f"filtered-lines: {numbers(skipped)}")
+    return out
+
+
+def nobody_reason(lines: list[SubscriberLine]) -> str | None:
+    recipients = [line for line in lines if line.kind == "recipient"]
+    if recipients:
+        return None
+    if malformed(lines) and not filtered(lines):
+        return "every subscriber line is malformed"
+    if malformed(lines) or filtered(lines) or any(line.kind == "optedout" for line in lines):
+        return "no recipient for this release"
+    return "no valid subscribers"
+
+
+def settle_lines(tool: str, version: str) -> list[str]:
+    delivered = f"{SCRIPT} --settle delivered --tool {tool} --version {version}"
+    again = f"{SCRIPT} --settle again --tool {tool} --version {version}"
+    return [f"settle-delivered: {delivered}", f"settle-again: {again}"]
+
+
+def format_block(count: int, subject: str, body: str, why: str = "") -> str:
+    return (
+        f"{HANDOVER_BEGIN}\n"
+        "Subscribers have NOT been notified.\n"
+        + (f"why: {why}\n" if why else "")
+        + f"subscribers: {count}\n"
+        f"subject: {subject}\n"
+        f"{BODY_BEGIN}\n"
+        f"{body.rstrip()}\n"
+        f"{BODY_END}\n"
+        f"{HANDOVER_INSTRUCTION}\n"
+        f"{HANDOVER_END}\n"
     )
-    if signed_in:
-        return True, ""
-    return False, "gws is installed but not signed in"
+
+
+def report_means_sent(text: str) -> bool:
+    if "status: in progress" in text:
+        return False
+    if "marked-sent:" in text:
+        return True
+    return _NOTIFIED.search(text) is not None
+
+
+def first_recipient(lines: list[SubscriberLine]) -> SubscriberLine | None:
+    for line in lines:
+        if line.kind == "recipient":
+            return line
+    return None
+
+
+def migrate(state_dir: str, subscribers: str) -> None:
+    """Convert old per-release reports once. Counts only, never an address."""
+    if not os.path.isdir(state_dir):
+        return
+    migrated = 0
+    removed_addresses = 0
+    removed_old = 0
+    for tool in sorted(os.listdir(state_dir)):
+        tool_dir = os.path.join(state_dir, tool)
+        if not os.path.isdir(tool_dir) or not _COMPONENT.match(tool):
+            continue
+        for version in sorted(os.listdir(tool_dir)):
+            version_dir = os.path.join(tool_dir, version)
+            report = os.path.join(version_dir, "report")
+            if not os.path.isfile(report) or not _COMPONENT.match(version):
+                continue
+            try:
+                with open(report, "rb") as handle:
+                    raw = handle.read()
+            except OSError:
+                continue
+            if b"@" in raw:
+                removed_addresses += 1
+            text = raw.decode("utf-8", "replace")
+            if report_means_sent(text):
+                try:
+                    lines, _warning = read_subscribers(subscribers, tool)
+                except ListError:
+                    lines = []
+                recipient = first_recipient(lines)
+                facts = read_facts(version_dir)
+                if recipient and facts.get(recipient.digest) != "sent":
+                    write_fact(version_dir, recipient.digest, "sent")
+                    migrated += 1
+            try:
+                os.remove(report)
+                removed_old += 1
+            except OSError:
+                pass
+    if migrated or removed_addresses or removed_old:
+        print(f"migrated-sent: {migrated}", file=sys.stderr)
+        print(f"removed-address-records: {removed_addresses}", file=sys.stderr)
+        print(f"removed-old-records: {removed_old}", file=sys.stderr)
 
 
 def gws_send(binary: str, to: str, subject: str, body: str, timeout: float) -> None:
     raw = base64.urlsafe_b64encode(rfc822(to, subject, body)).decode("ascii")
-    payload = json.dumps({"raw": raw})
-    params = json.dumps({"userId": "me"})
     try:
         proc = subprocess.run(
             [
@@ -357,27 +602,27 @@ def gws_send(binary: str, to: str, subject: str, body: str, timeout: float) -> N
                 "messages",
                 "send",
                 "--params",
-                params,
+                json.dumps({"userId": "me"}),
                 "--json",
-                payload,
+                json.dumps({"raw": raw}),
             ],
             check=False,
             capture_output=True,
             text=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SendError(redact(str(exc))) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SendError("sender timed out") from exc
+    except OSError as exc:
+        raise SendError("sender could not start") from exc
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise SendError(redact(detail))
+        raise SendError(f"sender exited {proc.returncode}")
 
 
 def command_send(program: str, to: str, subject: str, body: str, timeout: float) -> None:
     env = os.environ.copy()
     env["NOTIFY_TO"] = to
     env["NOTIFY_SUBJECT"] = subject
-    env.pop("NOTIFY_ALL", None)
     try:
         proc = subprocess.run(
             [program],
@@ -387,219 +632,493 @@ def command_send(program: str, to: str, subject: str, body: str, timeout: float)
             timeout=timeout,
             env=env,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SendError(redact(str(exc))) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SendError("sender timed out") from exc
+    except OSError as exc:
+        raise SendError("sender could not start") from exc
     if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
-        raise SendError(redact(detail))
+        raise SendError(f"sender exited {proc.returncode}")
 
 
-def format_outcomes(
-    tool: str,
-    version: str,
-    notified: list[str],
-    failed: list[tuple[str, str]],
-    filtered: list[str],
-    skipped: list[str],
-    retry_path: str | None = None,
-) -> str:
-    lines = [f"notify: {tool} v{version}"]
-    for email in notified:
-        lines.append(f"notified: {email}")
-    for email, reason in failed:
-        lines.append(f"not-notified: {email}: {reason}")
-    for email in filtered:
-        lines.append(f"filtered: {email}")
-    for item in skipped:
-        lines.append(f"skipped: {item}")
-    if not notified and not failed and not filtered and not skipped:
-        lines.append("subscribers: none")
-    if failed and retry_path:
-        lines.append(f"retry: remove {retry_path}")
-    return "\n".join(lines) + "\n"
+def claude_send(binary: str, to: str, subject: str, body: str, timeout: float) -> None:
+    """Send through the owner's Gmail connector with one `claude -p` call.
 
-
-def format_dry_run(
-    tool: str,
-    version: str,
-    recipients: list[str],
-    subject: str,
-    body: str,
-    filtered: list[str],
-    skipped: list[str],
-) -> str:
-    lines = [
-        f"dry-run: {tool} v{version}",
-        f"would-send: {len(recipients)}",
+    The model is only the hands: it is given the exact arguments. The
+    stream is then checked, so a changed address, subject or body is
+    caught, and a send with no message id is not counted as sent.
+    """
+    if not _EMAIL.match(to):
+        raise UsageError(f"refusing to address {to!r}")
+    args = {"to": [to], "subject": subject, "body": body}
+    prompt = (
+        f"Call the tool {GMAIL_SEND_TOOL} exactly once, with exactly these JSON arguments "
+        "and no changes of any character, then stop. Do not call any other tool and do "
+        "not retry. Arguments:\n" + json.dumps(args, ensure_ascii=False)
+    )
+    cmd = [
+        binary, "-p", "--model", "haiku", "--output-format", "stream-json", "--verbose",
+        "--allowedTools", GMAIL_SEND_TOOL, "--no-session-persistence", prompt,
     ]
-    for email in filtered:
-        lines.append(f"filtered: {email}")
-    for item in skipped:
-        lines.append(f"skipped: {item}")
-    blocks = []
-    for email in recipients:
-        blocks.append(f"to: {email}\nsubject: {subject}\n\n{body}".rstrip("\n"))
-    text = "\n".join(lines)
-    if blocks:
-        text += "\n\n" + "\n\n---\n\n".join(blocks)
-    return text + "\n"
+    try:
+        proc = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=max(timeout, CLAUDE_MIN_TIMEOUT),
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SentUnverified("sender timed out; the message may have gone out") from exc
+    except OSError as exc:
+        raise SendError("sender could not start") from exc
+    calls: list[dict] = []
+    results: dict[str, tuple[bool, str]] = {}
+    for raw in proc.stdout.splitlines():
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        content = (event.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use" and item.get("name") == GMAIL_SEND_TOOL:
+                calls.append(item)
+            elif item.get("type") == "tool_result":
+                text = item.get("content")
+                if isinstance(text, list):
+                    text = " ".join(part.get("text", "") for part in text if isinstance(part, dict))
+                results[item.get("tool_use_id", "")] = (bool(item.get("is_error")), str(text))
+    if not calls:
+        raise SendError(f"the connector was not called (exit {proc.returncode})")
+    accepted = [
+        call for call in calls
+        if call.get("id") in results and not results[call["id"]][0] and '"id"' in results[call["id"]][1]
+    ]
+    if not accepted:
+        raise SendError("the connector refused the message")
+    if len(calls) != 1 or calls[0].get("input") != args:
+        raise SentUnverified("the connector sent, but the message differs from what was built")
 
 
-def sender_status(kind: str, send_cmd: str | None, gws_bin: str, timeout: float) -> tuple[bool, str]:
-    if kind == "none":
-        return False, "no sender configured"
+def repo_is_public(owner: str, repo: str, timeout: float = 15) -> bool | None:
+    """True for public, False for private or missing, None when unknown.
+
+    Anonymous, so a private repository answers 404.
+    """
+    request = urllib.request.Request(f"https://github.com/{owner}/{repo}", method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status == 200
+    except urllib.error.HTTPError as exc:
+        return False if exc.code in (403, 404, 410) else None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+
+
+def private_link_problem(text: str, mode: str) -> str | None:
+    """A reason when the notice links a repository that is not public."""
+    if mode == "off":
+        return None
+    seen: set[tuple[str, str]] = set()
+    for owner, repo in _REPO_URL.findall(text):
+        repo = repo.removesuffix(".git").rstrip(".")
+        key = (owner.lower(), repo.lower())
+        if key in seen or not repo:
+            continue
+        seen.add(key)
+        verdict = repo_is_public(owner, repo)
+        if verdict is False:
+            return f"the notice links {owner}/{repo}, which is not public"
+        if verdict is None:
+            return f"could not confirm that {owner}/{repo} is public"
+    return None
+
+
+def deliver(kind: str, send_cmd: str | None, gws_bin: str, to: str, subject: str, body: str, timeout: float, claude_bin: str = "claude") -> None:
+    if kind == "claude":
+        claude_send(claude_bin, to, subject, body, timeout)
+        return
     if kind == "command":
         if not send_cmd:
-            raise UsageError("--sender command requires --send-cmd")
-        return True, ""
-    if kind == "gws":
-        return True, ""
-    if kind == "auto":
-        return gws_signed_in(gws_bin, timeout)
-    raise UsageError(f"unknown sender {kind}")
-
-
-def deliver(kind: str, send_cmd: str | None, gws_bin: str, to: str, subject: str, body: str, timeout: float) -> None:
-    if kind == "command":
-        if not send_cmd:
-            raise SendError("no send command")
+            raise SendError("sender could not start")
         command_send(send_cmd, to, subject, body, timeout)
         return
-    if kind in ("gws", "auto"):
+    if kind == "gws":
         gws_send(gws_bin, to, subject, body, timeout)
         return
-    raise SendError("no sender configured")
+    raise SendError("sender could not start")
+
+
+def require_message(cfg: argparse.Namespace) -> tuple[str, str, str] | None:
+    if bool(cfg.notes) == bool(cfg.notes_file):
+        which = "both" if cfg.notes else "neither"
+        fail(f"pass exactly one of --notes and --notes-file ({which})")
+        return None
+    if cfg.notes_file:
+        try:
+            with open(cfg.notes_file, "rb") as handle:
+                notes = handle.read().decode("utf-8")
+        except UnicodeDecodeError:
+            fail("notes file is not valid utf-8")
+            return None
+        except OSError:
+            fail("notes file unreadable")
+            return None
+    else:
+        notes = cfg.notes
+    if not cfg.release_url.strip() or not cfg.upgrade.strip():
+        fail("--release-url and --upgrade must not be empty")
+        return None
+    return notes, cfg.release_url, cfg.upgrade
+
+
+def load(cfg: argparse.Namespace, tool: str, version: str) -> tuple[list[SubscriberLine], str] | None:
+    try:
+        lines, warning = read_subscribers(cfg.subscribers, tool)
+    except ListError as exc:
+        fail(exc.reason)
+        return None
+    warn(warning)
+    return lines, release_dir(cfg.state_dir, tool, version)
+
+
+def handoff_waiting(directory: str, pending: list[SubscriberLine]) -> list[str] | None:
+    when = read_handoff(directory) if os.path.isdir(directory) else None
+    if when and pending:
+        return [
+            "outcome: handoff-waiting",
+            "reason: a handoff is already waiting on the Overseer",
+            f"handoff-time: {when}",
+            f"pending: {len(unique_pending(pending))}",
+        ]
+    return None
+
+
+def outcome_for_quiet(lines: list[SubscriberLine], pending, sent, uncertain) -> list[str] | None:
+    reason = nobody_reason(lines)
+    if reason is not None:
+        return ["outcome: nobody", f"reason: {reason}", *list_summary(lines)]
+    if pending:
+        return None
+    if uncertain:
+        return [
+            "outcome: uncertain",
+            f"uncertain: {len(unique_pending(uncertain))}",
+            f"sent: {len(unique_pending(sent))}",
+            "pending: 0",
+        ]
+    return [
+        "outcome: already-complete",
+        f"sent: {len(unique_pending(sent))}",
+        "pending: 0",
+        *list_summary(lines),
+    ]
+
+
+def cmd_dry_run(cfg: argparse.Namespace, tool: str, version: str) -> int:
+    built = require_message(cfg)
+    if built is None:
+        return 0
+    notes, url, upgrade = built
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    facts = read_facts(directory) if os.path.isdir(directory) else {}
+    pending, _sent, _uncertain = bucket(lines, facts)
+    to_send = unique_pending(pending)
+    subject = subject_for(tool, version)
+    body = message_body(notes, url, upgrade, tool)
+    if to_send and contains_address(body, known_addresses(lines)):
+        return emit(["outcome: refused", "reason: the notice contains a subscriber address"])
+    private = private_link_problem(body, cfg.repo_check)
+    if private:
+        return emit(["outcome: refused", f"reason: {private}"])
+    reason = nobody_reason(lines)
+    out = [
+        "outcome: dry-run",
+        "sender: " + ("claude" if cfg.sender in ("auto", "claude") and shutil.which(cfg.claude_bin) else "none (handoff block)")
+        if cfg.sender != "gws" and cfg.sender != "command" else f"sender: {cfg.sender}",
+        f"would-send: {len(to_send)}",
+        f"lines: {numbers(to_send)}" if to_send else "lines:",
+        *list_summary(lines),
+    ]
+    if reason:
+        out.insert(1, f"reason: {reason}")
+    if to_send:
+        out.extend(["subject: " + subject, BODY_BEGIN, body.rstrip("\n"), BODY_END])
+    return emit(out)
+
+
+def cmd_pending(cfg: argparse.Namespace, tool: str, version: str) -> int:
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    facts = read_facts(directory) if os.path.isdir(directory) else {}
+    pending, _sent, _uncertain = bucket(lines, facts)
+    if pending:
+        sys.stdout.write("".join(f"{line.number}\n" for line in pending))
+    return 0
+
+
+def cmd_mark_sent(cfg: argparse.Namespace, tool: str, version: str) -> int:
+    raw = [part.strip() for part in cfg.lines.split(",") if part.strip()]
+    if not raw:
+        return emit(["outcome: refused", "reason: --mark-sent requires --lines"])
+    try:
+        wanted = [int(part) for part in raw]
+    except ValueError:
+        return emit(["outcome: refused", "reason: --lines must be line numbers"])
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    by_number = {line.number: line for line in lines}
+    facts = read_facts(directory) if os.path.isdir(directory) else {}
+    pending, _sent, _uncertain = bucket(lines, facts)
+    pending_numbers = {line.number for line in pending}
+    problems = []
+    chosen: list[SubscriberLine] = []
+    for number in wanted:
+        line = by_number.get(number)
+        if line is None:
+            problems.append(f"line {number} is not a recipient")
+        elif line.kind == "malformed":
+            problems.append(f"line {number} is malformed")
+        elif line.kind == "filtered":
+            problems.append(f"line {number} is filtered out")
+        elif number not in pending_numbers:
+            problems.append(f"line {number} is not pending")
+        else:
+            chosen.append(line)
+    if problems:
+        return emit(["outcome: refused", *[f"reason: {problem}" for problem in problems]])
+    lock = ReleaseLock(directory)
+    try:
+        if not lock.held:
+            return emit(["outcome: in-progress"])
+        facts = read_facts(directory)
+        pending, _sent, _uncertain = bucket(lines, facts)
+        pending_numbers = {line.number for line in pending}
+        if any(line.number not in pending_numbers for line in chosen):
+            return emit(["outcome: refused", "reason: a line is not pending"])
+        for line in unique_pending(chosen):
+            write_fact(directory, line.digest, "sent")
+        return emit(["outcome: marked", f"lines: {numbers(chosen)}"])
+    finally:
+        lock.release()
+
+
+def cmd_settle(cfg: argparse.Namespace, tool: str, version: str) -> int:
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    if not os.path.isdir(directory):
+        return emit(["outcome: settled", "uncertain: 0"])
+    lock = ReleaseLock(directory)
+    try:
+        if not lock.held:
+            return emit(["outcome: in-progress"])
+        facts = read_facts(directory)
+        pending, sent, uncertain = bucket(lines, facts)
+        uncertain_digests = {line.digest for line in uncertain}
+        if cfg.settle == "delivered":
+            for email_digest in uncertain_digests:
+                write_fact(directory, email_digest, "sent")
+        else:
+            for email_digest in uncertain_digests:
+                remove_fact(directory, email_digest)
+        facts = read_facts(directory)
+        pending, sent, uncertain = bucket(lines, facts)
+        return emit(
+            [
+                "outcome: settled",
+                f"uncertain: {len(unique_pending(uncertain))}",
+                f"sent: {len(unique_pending(sent))}",
+                f"pending: {len(unique_pending(pending))}",
+            ]
+        )
+    finally:
+        lock.release()
+
+
+def cmd_send(cfg: argparse.Namespace, tool: str, version: str, sender: str) -> int:
+    built = require_message(cfg)
+    if built is None:
+        return 0
+    notes, url, upgrade = built
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    subject = subject_for(tool, version)
+    body = message_body(notes, url, upgrade, tool)
+    if contains_address(body, known_addresses(lines)):
+        return emit(["outcome: refused", "reason: the notice contains a subscriber address"])
+    private = private_link_problem(body, cfg.repo_check)
+    if private:
+        return emit(["outcome: refused", f"reason: {private}"])
+    if nobody_reason(lines):
+        facts = read_facts(directory) if os.path.isdir(directory) else {}
+        pending, sent, uncertain = bucket(lines, facts)
+        quiet = outcome_for_quiet(lines, pending, sent, uncertain)
+        return emit(quiet or ["outcome: nobody", "reason: no valid subscribers"])
+    lock = ReleaseLock(directory)
+    try:
+        if not lock.held:
+            return emit(["outcome: in-progress"])
+        facts = read_facts(directory)
+        pending, sent, uncertain = bucket(lines, facts)
+        waiting = handoff_waiting(directory, pending)
+        if waiting is not None:
+            return emit([*waiting, *list_summary(lines)])
+        quiet = outcome_for_quiet(lines, pending, sent, uncertain)
+        if quiet is not None and not pending:
+            if uncertain:
+                quiet.extend(settle_lines(tool, version))
+            return emit(quiet)
+        failed: list[SubscriberLine] = []
+        unverified: list[SubscriberLine] = []
+        reason = ""
+        for line in unique_pending(pending):
+            write_fact(directory, line.digest, "sending")
+            try:
+                deliver(sender, cfg.send_cmd, cfg.gws_bin, line.email or "", subject, body, cfg.timeout, cfg.claude_bin)
+            except SentUnverified as exc:
+                # It may have gone out: keep the `sending` fact so it is never resent.
+                unverified.append(line)
+                reason = str(exc)
+            except SendError as exc:
+                remove_fact(directory, line.digest)
+                failed.append(line)
+                reason = str(exc)
+            else:
+                write_fact(directory, line.digest, "sent")
+        facts = read_facts(directory)
+        pending, sent, uncertain = bucket(lines, facts)
+        if failed:
+            outcome = "partly-sent"
+        elif pending or uncertain:
+            outcome = "partly-sent"
+        else:
+            outcome = "sent"
+        out = [
+            f"outcome: {outcome}",
+            f"sent: {len(unique_pending(sent))}",
+            f"pending: {len(unique_pending(pending))}",
+            f"failed: {len(unique_pending(failed))}",
+            f"uncertain: {len(unique_pending(uncertain))}",
+            *list_summary(lines),
+        ]
+        if failed:
+            out.append(f"failed-lines: {numbers(failed)}")
+            out.append(f"reason: {reason}")
+        if unverified:
+            out.append(f"unverified-lines: {numbers(unverified)}")
+            out.append(f"reason: {reason}")
+        if uncertain:
+            out.extend(settle_lines(tool, version))
+        return emit(out)
+    finally:
+        lock.release()
+
+
+def cmd_handoff(cfg: argparse.Namespace, tool: str, version: str, why: str) -> int:
+    built = require_message(cfg)
+    if built is None:
+        return 0
+    notes, url, upgrade = built
+    loaded = load(cfg, tool, version)
+    if loaded is None:
+        return 0
+    lines, directory = loaded
+    subject = subject_for(tool, version)
+    body = message_body(notes, url, upgrade, tool)
+    private = private_link_problem(body, cfg.repo_check)
+    if private:
+        return emit(["outcome: refused", f"reason: {private}"])
+    if nobody_reason(lines):
+        return emit(outcome_for_quiet(lines, [], [], []) or ["outcome: nobody", "reason: no valid subscribers"])
+    lock = ReleaseLock(directory)
+    try:
+        if not lock.held:
+            return emit(["outcome: in-progress"])
+        facts = read_facts(directory)
+        pending, sent, uncertain = bucket(lines, facts)
+        quiet = outcome_for_quiet(lines, pending, sent, uncertain)
+        if quiet is not None and not pending:
+            if uncertain:
+                quiet.extend(settle_lines(tool, version))
+            return emit(quiet)
+        waiting = handoff_waiting(directory, pending)
+        if waiting is not None:
+            return emit([*waiting, *list_summary(lines)])
+        to_hand = unique_pending(pending)
+        block = format_block(len(to_hand), subject, body, why)
+        if contains_address(block, known_addresses(lines)):
+            return emit(["outcome: refused", "reason: the notice contains a subscriber address"])
+        write_handoff(directory, now())
+        return emit(
+            [
+                "outcome: block",
+                f"reason: {why}",
+                f"pending: {len(to_hand)}",
+                f"lines: {numbers(to_hand)}",
+                *list_summary(lines),
+                block.rstrip("\n"),
+            ]
+        )
+    finally:
+        lock.release()
+
+
+def conflicting(cfg: argparse.Namespace) -> str | None:
+    actions = [name for name in ("mark_sent", "pending", "settle") if getattr(cfg, name)]
+    if cfg.dry_run and (cfg.mark_sent or cfg.settle or cfg.pending):
+        return "--dry-run cannot be combined with --mark-sent, --pending, or --settle"
+    if len(actions) > 1:
+        return "pass only one of --mark-sent, --pending, and --settle"
+    if cfg.mark_sent and not cfg.lines.strip():
+        return "--mark-sent requires --lines"
+    if cfg.sender == "command" and not cfg.send_cmd and not cfg.dry_run and not actions:
+        return "--sender command requires --send-cmd"
+    return None
 
 
 def run(cfg: argparse.Namespace) -> int:
+    problem = conflicting(cfg)
+    if problem:
+        return emit(["outcome: refused", f"reason: {problem}"])
     try:
         tool = normal_tool(cfg.tool)
         version = normal_version(cfg.version)
     except UsageError as exc:
-        print(f"notify: not-run: {exc}")
-        return 0
-
-    if bool(cfg.notes) == bool(cfg.notes_file):
-        which = "both" if cfg.notes else "neither"
-        print(f"notify: not-run: pass exactly one of --notes and --notes-file ({which})")
-        return 0
-    if cfg.notes_file:
-        try:
-            with open(cfg.notes_file, encoding="utf-8") as handle:
-                notes = handle.read()
-        except OSError as exc:
-            print(f"notify: not-run: notes file unreadable: {exc}")
-            return 0
-    else:
-        notes = cfg.notes
-
-    if not cfg.release_url.strip() or not cfg.upgrade.strip():
-        print("notify: not-run: --release-url and --upgrade must not be empty")
-        return 0
-
-    subscribers, skipped, problem = load_subscribers(cfg.subscribers)
-    subject = subject_for(tool, version)
-    body = message_body(notes, cfg.release_url, cfg.upgrade)
-    recipients, filtered = select(subscribers, tool) if not problem else ([], [])
-
+        return fail(str(exc))
+    if not cfg.dry_run:
+        migrate(cfg.state_dir, cfg.subscribers)
     if cfg.dry_run:
-        if problem:
-            print(f"dry-run: {tool} v{version}\nwould-send: 0\nnote: subscriber list missing\n")
-            return 0
-        print(format_dry_run(tool, version, recipients, subject, body, filtered, skipped), end="")
-        return 0
-
-    try:
-        available, why = sender_status(cfg.sender, cfg.send_cmd, cfg.gws_bin, cfg.timeout)
-    except UsageError as exc:
-        print(f"notify: not-run: {exc}")
-        return 0
-
-    # No signed-in sender: hand the notice to the Overseer. Send
-    # nothing and write no claim. An existing claim (from a real send
-    # or --mark-sent) still means this release was already told.
-    if not available:
-        prior = existing_report(cfg.state_dir, tool, version)
-        if prior is not None:
-            print(f"notify: {tool} v{version}\nalready-sent: yes\nsent-nothing\n{prior}", end="")
-            return 0
-        if problem:
-            note = "subscriber list missing" if "missing" in problem else "subscriber list unreadable"
-            print(format_handover(0, subject, body, note=note), end="")
-            return 0
-        print(format_handover(len(recipients), subject, body), end="")
-        return 0
-
-    if problem:
-        print(f"notify: {tool} v{version}\nnot-run: subscriber list unreadable")
-        return 0
-
-    try:
-        leaf, prior = claim(cfg.state_dir, tool, version)
-    except (UsageError, OSError) as exc:
-        print(f"notify: {tool} v{version}\nnot-notified: (none): could not record the send: {exc}")
-        return 0
-    if prior is not None:
-        print(f"notify: {tool} v{version}\nalready-sent: yes\nsent-nothing\n{prior}", end="")
-        return 0
-
-    notified: list[str] = []
-    failed: list[tuple[str, str]] = []
-    for email in recipients:
-        try:
-            deliver(cfg.sender, cfg.send_cmd, cfg.gws_bin, email, subject, body, cfg.timeout)
-        except SendError as exc:
-            failed.append((email, str(exc)))
+        return cmd_dry_run(cfg, tool, version)
+    if cfg.pending:
+        return cmd_pending(cfg, tool, version)
+    if cfg.mark_sent:
+        return cmd_mark_sent(cfg, tool, version)
+    if cfg.settle:
+        return cmd_settle(cfg, tool, version)
+    sender = cfg.sender
+    if sender == "auto":
+        if shutil.which(cfg.claude_bin):
+            sender = "claude"
         else:
-            notified.append(email)
-    text = format_outcomes(
-        tool, version, notified, failed, filtered, skipped, retry_path=leaf
-    )
-    try:
-        write_report(leaf, "\n".join(text.splitlines()[1:]) + "\n")
-    except OSError as exc:
-        text += f"record: failed: {exc}\n"
-    print(text, end="")
-    return 0
-
-
-def mark_sent(cfg: argparse.Namespace) -> int:
-    """Record that this tool and version was already sent. Sends nothing."""
-    try:
-        tool = normal_tool(cfg.tool)
-        version = normal_version(cfg.version)
-    except UsageError as exc:
-        print(f"notify: not-run: {exc}")
-        return 0
-    subscribers, _skipped, problem = load_subscribers(cfg.subscribers)
-    if problem:
-        print(f"notify: {tool} v{version}\nnot-run: subscriber list unreadable")
-        return 0
-    recipients, _filtered = select(subscribers, tool)
-    report = f"marked-sent: yes\nsubscribers: {len(recipients)}\n"
-    try:
-        leaf, prior = claim(cfg.state_dir, tool, version)
-    except (UsageError, OSError) as exc:
-        print(f"notify: {tool} v{version}\nnot-run: could not record the send: {exc}")
-        return 0
-    if prior is not None:
-        print(f"notify: {tool} v{version}\nalready-sent: yes\nsent-nothing\n{prior}", end="")
-        return 0
-    try:
-        write_report(leaf, report)
-    except OSError as exc:
-        print(f"notify: {tool} v{version}\nrecord: failed: {exc}")
-        return 0
-    print(f"notify: {tool} v{version}\n{report}", end="")
-    return 0
+            return cmd_handoff(cfg, tool, version, f"no sender can start: {cfg.claude_bin} is not on the PATH")
+    if sender in ("command", "gws", "claude"):
+        return cmd_send(cfg, tool, version, sender)
+    return cmd_handoff(cfg, tool, version, "sender none was asked for")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="notify.py",
-        description="Email each release subscriber once for a tool version.",
-        exit_on_error=False,
-    )
+    parser = argparse.ArgumentParser(prog="notify.py", exit_on_error=False)
     parser.add_argument("--tool", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--notes")
@@ -610,7 +1129,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--state-dir", default=DEFAULT_STATE)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--mark-sent", action="store_true")
-    parser.add_argument("--sender", choices=("auto", "gws", "command", "none"), default="auto")
+    parser.add_argument("--lines", default="")
+    parser.add_argument("--pending", action="store_true")
+    parser.add_argument("--settle", choices=("delivered", "again"))
+    parser.add_argument("--sender", choices=("auto", "claude", "gws", "command", "none"), default="auto")
+    parser.add_argument("--claude-bin", default="claude")
+    parser.add_argument("--repo-check", choices=("web", "off"), default="web")
     parser.add_argument("--send-cmd")
     parser.add_argument("--gws-bin", default="gws")
     parser.add_argument("--timeout", type=float, default=15)
@@ -620,16 +1144,29 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise UsageError(str(exc)) from exc
 
 
+def add_optout_command(argv: list[str]) -> int:
+    """`--add-optout ADDRESS TOOL|* [--subscribers PATH]`: record an unsubscribe."""
+    path = DEFAULT_SUBSCRIBERS
+    if len(argv) == 4 and argv[2] == "--subscribers":
+        path, argv = argv[3], argv[:2]
+    if len(argv) != 2:
+        return fail("usage: --add-optout ADDRESS TOOL|*")
+    try:
+        add_optout(optout_path_for(path), argv[0], argv[1])
+    except UsageError as exc:
+        return fail(str(exc))
+    return emit(["outcome: opted-out", f"tool: {argv[1]}"])
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv and argv[0] == "--add-optout":
+        return add_optout_command(argv[1:])
     try:
         cfg = parse_args(argv)
     except UsageError as exc:
-        print(f"notify: not-run: {exc}")
-        return 0
-    if cfg.mark_sent:
-        return mark_sent(cfg)
+        return fail(str(exc))
     return run(cfg)
 
 

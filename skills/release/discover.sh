@@ -1,8 +1,45 @@
 #!/usr/bin/env bash
 # Phase 1 Discovery script for the /release skill.
 # Gathers all discovery information from the current repo in one invocation.
-# Takes no arguments — discovers everything from the working directory.
+# With --checked, gate one publishing command instead of gathering data.
 set -euo pipefail
+
+# Discovery scans without --action: a hit is reported, never approved, so it
+# stops before commit subjects can be shown. A published command (--checked)
+# scans again on the final checkout with the action it is about to take: a hit
+# then asks the owner's fingerprint on a pad (Jevons step-up) and passes only
+# on that approval of this commit. Run it before the push, in the checkout of
+# the commit to publish, and push that commit; never from a pre-push hook.
+if [[ ${1:-} != --checked ]]; then
+    "$HOME/.local/bin/confidential-check" >&2
+else
+    shift
+    if [[ $# -eq 0 ]]; then
+        echo "release: --checked requires a command" >&2
+        exit 2
+    fi
+    action=push
+    if [[ $(basename -- "$1") == gh ]]; then
+        for word in "$@"; do
+            if [[ $word == release ]]; then
+                action=release
+            fi
+        done
+    else
+        for word in "$@"; do
+            if [[ $word == tag ]]; then
+                action=tag
+                break
+            fi
+        done
+    fi
+    "$HOME/.local/bin/confidential-check" --action "$action" >&2
+    if ! git diff --quiet HEAD --; then
+        echo "release: cannot publish with unverified tracked changes" >&2
+        exit 1
+    fi
+    exec "$@"
+fi
 
 # ---------------------------------------------------------------------------
 # Helpers
