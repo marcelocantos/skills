@@ -1,6 +1,6 @@
 ---
 name: waw
-description: "Where Are We?" — Context restoration after being AFK. Default is a quick recap; `/waw all` runs the full deep briefing.
+description: "Where Are We? - Context restoration after being AFK. Default is a quick recap; `/waw all` runs the full deep briefing."
 user-invocable: true
 args: "[all]"
 ---

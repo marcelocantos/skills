@@ -59,10 +59,7 @@ Always use full clickable URLs (`https://github.com/org/repo`), never the short 
 
 ## Code
 
-- **Clarity over decomposition.** Avoid "Clean Code"/maximal-decomposition dogma. A linear function the reader can scan top-to-bottom beats the same logic shattered into named helpers. Extract only when logic genuinely repeats, a piece needs its own scope for concurrency, or a chunk has earned a name that explains *why*. "It would be cleaner" is not enough. Applies with extra force to example/illustrative code — inline everything. Test: would a first-time reader understand it *better* after extraction? If not, don't.
-- **No magic numbers** — use an enum, named constant, or symbolic value when one is available (all languages).
-- **Modular along orthogonal concerns** — keep platform-specific code separate from platform-neutral logic (separate files/units, not scattered `#ifdef`s).
-- **Refactor in small, targeted steps** alongside feature work; avoid sweeping rewrites.
+Before writing, reviewing or refactoring code, read ~/.claude/policy-code.md.
 
 ## Defensive coding
 
@@ -83,7 +80,7 @@ Before device onboarding, real-device deploy/smoke, fleet coverage or buy advice
 ## Background processes and waiting
 
 - Never write `sleep N && <check>` — the harness blocks long leading sleeps, and the pattern can't react to early completion. If you catch yourself writing `sleep`, pick the right primitive below.
-- Next step depends on a long command (gate before push, build before deploy) → the whole workflow is one cvfile target, started and waited for in the foreground, in this turn (see "Long-running jobs" in `AGENTS.md`). Run `id=$(timeout 590 cv -d -wait -label <name> <target>)` as a foreground Bash call with `timeout: 600000`; while it exits 124, run `timeout 590 cv -wait "$id"` the same way, and take the last exit status as the job's. Never end the turn while such a job runs: nothing wakes a finished turn. A chain of `cv -d -- <command>` jobs is not a workflow.
+- Before waiting on a long command, read ~/.claude/policy-cv.md.
 - Genuinely other work to do meanwhile → Bash `run_in_background: true`; you're notified on exit only while the session is still in a turn. It dies with the session. Collect the result before finishing.
 - Wait on a condition (log line, port open, file exists) → `Monitor` with an `until <check>; do sleep 2; done` loop.
 - Come back after a real wait (minutes+) → `ScheduleWakeup`.
@@ -92,18 +89,7 @@ Before device onboarding, real-device deploy/smoke, fleet coverage or buy advice
 
 - Default branch is always `master`; never create or suggest `main`.
 - Repos live under `~/work/github.com/<org>/<repo>/` (also `bitbucket.com`, etc.).
-- After cloning, if `scripts/hooks/` exists → `git config core.hooksPath scripts/hooks`.
-- **Redirecting `core.hooksPath` disables every hook in `.git/hooks`** — git reads
-  one hooks directory, not both. In an LFS repo (`filter=lfs` in `.gitattributes`)
-  that silently kills LFS's `pre-push` (objects stop uploading — pointers reach the
-  remote with nothing behind them) and its `post-checkout`/`post-merge`/`post-commit`
-  (pointers stop being smudged into real files). Before redirecting, commit LFS's
-  four hooks into `scripts/hooks/` so the tracked set is complete, and have any
-  custom `pre-push` gate end by chaining `git lfs pre-push "$@"` — capture git's
-  ref list from stdin first, since the gate's own commands can consume it. Then
-  `git lfs install` is never needed and can't clobber the gate. (Learned the hard
-  way: stock-car-racing lost LFS uploads for two weeks this way.)
-- Managed-repo list across all orgs → [`managed-repos.md`](~/.claude/managed-repos.md); `gh repo list` only shows one org at a time.
+- Before cloning, configuring hooks, working with LFS or listing managed repos, read ~/.claude/policy-git.md. Preserve all four LFS hooks before redirecting core.hooksPath.
 
 ## Pull requests (Ship plane)
 
@@ -117,10 +103,7 @@ See [Delivery: local work and shipping](AGENTS.md) and hard rule #7.
   CI green before merge. Squash-merges and releases outside the notify set
   need user confirmation. The gate and a cross-provider review supply
   confirmation for the next minor release in the notify set.
-- **Stacked PRs:** if a GitHub stack is already open, merge from the **top** via
-  `PUT …/pulls/{n}/merge-async` (squash + `direct_merge`) so downstack PRs land
-  together — never the multi-PR dance. Detail in `AGENTS.md` ("Merging stacked
-  pull requests"). `/push`’s `merge.sh` uses that path when the PR is stacked.
+- Before stacked PR work, read ~/.claude/policy-delivery.md.
 - Don't push to a PR branch that already has green CI without approval.
 - Fan-out → commit-and-stop; parent ships only if user asked.
 
@@ -128,12 +111,7 @@ See [Delivery: local work and shipping](AGENTS.md) and hard rule #7.
 
 Before starting any new work (user request, session start, resuming): call `bullseye_frontier(cwd)` or `bullseye_list(cwd)`. Maps to an existing target → run `/cv` before planning. No target → create one with `bullseye_put`. Don't enter plan mode until convergence is assessed. If a project has `docs/targets.yaml` or `bullseye.yaml`, call `bullseye_startup_context(cwd)` at session start (summarise only if actionable). If a bullseye call returns "tool not found", stop and report: **"Error: bullseye MCP server is not registered."** Assess convergence at decision boundaries (session start, run completion, blockage), not continuously.
 
-- Targets are desired states written as assertions, not tasks: "All tests pass on Windows", not "Fix Windows tests". Numbered 🎯T1, 🎯T1.1 — always use the prefix, no space after 🎯.
-- Targets, not GitHub issues, are the canonical record of followable work (exceptions: upstream third-party repos, or explicit user instruction).
-- Discover out-of-scope work mid-task → add a target, don't fix inline or drop a bare TODO. Target turns out wrong → fix the target first, then revisit the plan. The target is the source of truth.
-- Target lifecycle rides the commit that changes it — a dirty in-repo `bullseye.yaml` always stages with the work (`/commit` does this; `/push` refuses if it is still dirty). No yaml-only follow-up commits. No follow-up "retire X" PRs; the merge is the lifecycle event. Use `converging` only for work genuinely spanning multiple PRs.
-- Achieve when the code lands. Do not file "the released binary has the fix" siblings, and do not assign-to-owner waiting for `/release`. If the symptom is still there after ship, that is a new report (reopen or a new target).
-- After achieving a target → `/cv`. Decomposition model and tool reference → [`convergence.md`](~/.claude/convergence.md).
+Before filing, changing or closing targets, or handling out-of-scope discoveries, read ~/.claude/policy-targets.md.
 
 ## Gates
 
@@ -153,13 +131,7 @@ The `mnemo` MCP server indexes all session transcripts — the primary source fo
 
 ## Google Drive local mirror
 
-Google Drive for desktop mirrors all Drive content at
-`~/Library/CloudStorage/GoogleDrive-marcelo.cantos@gmail.com/` (`My Drive/` +
-`Shared drives/`, e.g. `Shared drives/Minicades SD2/` for Minicades art
-drops). Read files there directly instead of the Drive MCP connector, which
-caps downloads at 10 MB and returns base64. Files hydrate on first read —
-large ones may take a moment. The Drive MCP tools remain useful for search
-and metadata; the mirror is for content.
+Before accessing Google Drive, read ~/.claude/policy-drive.md.
 
 ## Tools, output & task conventions
 

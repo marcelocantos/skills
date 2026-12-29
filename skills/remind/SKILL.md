@@ -1,20 +1,45 @@
 ---
 name: remind
 description: >
-  Schedule a reminder that fires as a Slack DM at a future time.
-  Claude-only: requires claude.ai RemoteTrigger. Under Grok, refuse and
-  suggest Calendar or running /remind in Claude. Also lists and cancels
-  existing reminders.
+  Schedule, list and cancel reminders, follow-ups and recurring checks.
+  Claude uses claude.ai RemoteTrigger and a Slack DM; Codex uses its app
+  automation tool. Under Grok, refuse and suggest Calendar or running
+  /remind in Claude.
 user-invocable: true
 ---
 
 # remind
 
-## Grok / non-Claude harness
+## Codex
 
-**This skill does not work in Grok Build.** It depends on Claude.ai
+Use this section only in Codex, when `codex_app.automation_update` is
+available. Without that tool, follow "Other harnesses" below. Do not use
+`RemoteTrigger` or Slack MCP for a Codex reminder.
+
+- Use a **heartbeat** automation to wake this thread later, continue the
+  conversation, or follow up in less than about an hour. Do not stand in a
+  cron automation for it unless the user asks for a detached job.
+- Use a **cron** automation when the task should run on its own against
+  one or more workspaces, especially daily, weekly or monthly checks.
+- For a recurring worktree job with a local environment setup config, use
+  `suggested_create` or `suggested_update` so the user can review the
+  setup before it is saved.
+- Infer the schedule in the user's locale. Choose a short name if none is
+  given. Write a self-contained prompt with the task and the wanted
+  output, without the schedule.
+- To list, view, update or delete, inspect existing automations first and
+  update the matching one instead of creating a duplicate.
+- Defaults: status `ACTIVE`; destination `thread` for a heartbeat;
+  execution environment `local` for cron unless an isolated worktree is
+  asked for; reasoning effort `low` for a reminder, `medium` for a check
+  that needs synthesis or code reading.
+- Do not show raw RRULE strings to the user.
+
+## Other harnesses (Grok, or Codex without automations)
+
+**The rest of this skill does not work there.** It depends on Claude.ai
 `RemoteTrigger` routines and Slack MCP auth in the Claude routine
-context. If invoked under Grok (or any harness without `RemoteTrigger`):
+context. Without them:
 
 1. **Stop.** Do not invent a local cron substitute that pretends to be this skill.
 2. Tell the user options: run `/remind` in **Claude Code**, or schedule a
